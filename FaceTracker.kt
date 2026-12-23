@@ -17,6 +17,8 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
 import java.util.concurrent.Executors
+import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
+import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarkerResult
 import kotlin.math.*
 
 class Face(val scores: Map<String, Float>, val yaw: Float, val pitch: Float, val roll: Float, val time: Long)
@@ -26,6 +28,11 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
         private set
     private val executor = Executors.newSingleThreadExecutor()
     private var landmarker: FaceLandmarker? = null
+    @Volatile var pose: Pose? = null
+        private set
+    private var poseLandmarker: PoseLandmarker? = null
+    @Volatile private var headBox: FloatArray? = null // nose x, nose y, size in pixels
+    @Volatile private var headTime = 0L
     private var analysis: ImageAnalysis? = null
 
     init {
@@ -43,11 +50,23 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
                 landmarker = FaceLandmarker.createFromOptions(activity, options)
             }.onFailure { report(it) }
         }
+        executor.execute {
+            runCatching {
+                val options = PoseLandmarker.PoseLandmarkerOptions.builder()
+                    .setBaseOptions(BaseOptions.builder().setModelAssetPath("pose_landmarker_full.task").build())
+                    .setRunningMode(RunningMode.LIVE_STREAM)
+                    .setNumPoses(1)
+                    .setResultListener { r, image -> onPose(r, image.width, image.height) }
+                    .setErrorListener { e -> report(e) }
+                    .build()
+                poseLandmarker = PoseLandmarker.createFromOptions(activity, options)
+            }.onFailure { report(it) }
+        }
         val future = ProcessCameraProvider.getInstance(activity)
         future.addListener({
             runCatching {
                 val size = ResolutionSelector.Builder().setResolutionStrategy(ResolutionStrategy(
-                    Size(640, 480), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()
+                    Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()
                 val a = ImageAnalysis.Builder()
                     .setResolutionSelector(size)
                     .setTargetRotation(rotation)
@@ -72,7 +91,17 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
         val bitmap = it.toBitmap()
         val m = Matrix().apply { postRotate(it.imageInfo.rotationDegrees.toFloat()) }
         val upright = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true)
-        lm.detectAsync(BitmapImageBuilder(upright).build(), SystemClock.uptimeMillis())
+        val now = SystemClock.uptimeMillis()
+        poseLandmarker?.detectAsync(BitmapImageBuilder(upright).build(), now)
+        // Standing far away the face is tiny: crop around the head found by the pose model.
+        val box = headBox?.takeIf { now - headTime < 500 }
+        val face = if (box == null) upright else {
+            val side = box[2].toInt().coerceIn(1, min(upright.width, upright.height))
+            val x = (box[0].toInt() - side / 2).coerceIn(0, upright.width - side)
+            val y = (box[1].toInt() - side / 2).coerceIn(0, upright.height - side)
+            Bitmap.createBitmap(upright, x, y, side, side)
+        }
+        lm.detectAsync(BitmapImageBuilder(face).build(), now)
     }
 
     private fun onResult(r: FaceLandmarkerResult) {
@@ -87,8 +116,32 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
             SystemClock.uptimeMillis())
     }
 
+    private fun onPose(r: PoseLandmarkerResult, w: Int, h: Int) {
+        val world = r.worldLandmarks().firstOrNull() ?: return
+        val image = r.landmarks().firstOrNull() ?: return
+        fun px(i: Int) = image[i].x() * w
+        fun py(i: Int) = image[i].y() * h
+        val shoulders = hypot(px(11) - px(12), py(11) - py(12))
+        val ears = hypot(px(7) - px(8), py(7) - py(8))
+        headBox = floatArrayOf(px(0), py(0), max(160f, max(ears * 3.5f, shoulders * .9f)))
+        headTime = SystemClock.uptimeMillis()
+        val torso = hypot((px(11) + px(12) - px(23) - px(24)) / 2, (py(11) + py(12) - py(23) - py(24)) / 2)
+        // Position from apparent torso size: meters in the world model against pixels in the image.
+        val meters = hypot((world[11].x() + world[12].x() - world[23].x() - world[24].x()) / 2,
+            (world[11].y() + world[12].y() - world[23].y() - world[24].y()) / 2)
+        val scale = meters / torso.coerceAtLeast(1f) // meters per pixel
+        val located = intArrayOf(11, 12, 23, 24).all { world[it].visibility().orElse(0f) > .5f }
+        pose = Pose(
+            Array(33) { floatArrayOf(-world[it].x(), -world[it].y(), -world[it].z() * .7f) },
+            BooleanArray(33) { world[it].visibility().orElse(0f) > .5f },
+            -((px(23) + px(24)) / 2 - w / 2f) * scale,
+            max(w, h) * .8f * scale, // typical front camera focal length
+            located,
+            headTime)
+    }
+
     fun close() {
-        executor.execute { landmarker?.close(); landmarker = null }
+        executor.execute { landmarker?.close(); landmarker = null; poseLandmarker?.close(); poseLandmarker = null }
         executor.shutdown()
     }
 }

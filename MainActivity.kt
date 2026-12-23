@@ -40,7 +40,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
 
     private var yaw = 0f
     private var pitch = .05f
-    private var dist = 2.6f
+    private var dist = 3.9f
 
     private var avatar: Avatar? = null
     private var tracker: FaceTracker? = null
@@ -51,6 +51,12 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     private var neutral: Face? = null       // head zero
     private var baseline = emptyMap<String, Float>()
     private var headCamera = false
+    private var fullBody = true
+    private var zeroX = 0f
+    private var zeroDepth = 0f
+    private var walkX = 0f
+    private var walkZ = 0f
+    private val avatarZ get() = if (fullBody) .2f else -2.3f
     private var checked = false
     private var lastFrame = 0L
     private var lastRecorded = 0L
@@ -113,7 +119,11 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         bar.addView(Button(this).apply {
             text = "معايرة"
             setOnClickListener {
-                tracker?.latest?.let { neutral = it; this@MainActivity.baseline = it.scores }
+                message("قف في مكانك، المعايرة بعد 3 ثوان")
+                postDelayed({
+                    tracker?.latest?.let { neutral = it; this@MainActivity.baseline = it.scores }
+                    tracker?.pose?.takeIf { it.walking }?.let { zeroX = it.x; zeroDepth = it.depth }
+                }, 3000)
             }
         })
         bar.addView(Button(this).apply {
@@ -121,6 +131,14 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
             setOnClickListener {
                 headCamera = !headCamera
                 text = if (headCamera) "كاميرا الرأس: نعم" else "كاميرا الرأس: لا"
+            }
+        })
+        bar.addView(Button(this).apply {
+            text = "العرض: كامل"
+            setOnClickListener {
+                fullBody = !fullBody
+                dist = if (fullBody) 3.9f else 2.6f
+                text = if (fullBody) "العرض: كامل" else "العرض: الطاولة"
             }
         })
         root.addView(bar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
@@ -166,6 +184,8 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         face?.scores?.forEach { (name, score) ->
             val base = (baseline[name] ?: 0f).coerceAtMost(.8f)
             val target = ((score - base) / (1f - base)).coerceIn(0f, 1f)
+            // MediaPipe rarely reports a blink above ~0.6
+            val boosted = if (name.startsWith("eyeBlink")) ((target - .05f) / .45f).coerceIn(0f, 1f) else target
             // mirror: the user's left drives the character's right
             val key = when {
                 name.endsWith("Left") -> name.dropLast(4) + "Right"
@@ -173,7 +193,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
                 else -> name
             }
             val old = weights[key] ?: 0f
-            weights[key] = old + (target - old) * k
+            weights[key] = old + (boosted - old) * k
         }
         if (face == null) weights.keys.forEach { weights[it] = weights[it]!! * (1f - k * .3f) }
 
@@ -190,7 +210,16 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         voice += (((level - .05f) * 2f).coerceIn(0f, .5f) - voice) * k
         val jaw = weights["jawOpen"] ?: 0f
         val shown = if (voice > jaw) HashMap(weights).apply { put("jawOpen", voice) } else weights
-        a.apply(shown, headYaw, headPitch, headRoll)
+        val body = tracker?.pose?.takeIf { SystemClock.uptimeMillis() - it.time < 500 }
+        if (body != null && body.walking) {
+            if (zeroDepth == 0f) { zeroX = body.x; zeroDepth = body.depth }
+            // stepping toward the phone brings the character toward the viewer
+            walkX = (body.x - zeroX).coerceIn(-2f, 2f)
+            walkZ = (zeroDepth - body.depth).coerceIn(-1.2f, 1.5f)
+        }
+        val x = if (fullBody) walkX else 0f
+        val z = avatarZ + if (fullBody) walkZ else 0f
+        a.apply(shown, headYaw, headPitch, headRoll, body, x, z, 1f - exp(-dt * 14f), face != null)
     }
 
     private fun buildScene() {
@@ -227,12 +256,13 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     override fun doFrame(time: Long) {
         Choreographer.getInstance().postFrameCallback(this)
         animate(time)
-        val cy = if (headCamera) yaw + headYaw * .8f else yaw
-        val cp = if (headCamera) pitch - headPitch * .5f else pitch
+        val cy = if (headCamera) yaw - headYaw * .8f else yaw
+        val cp = if (headCamera) pitch + headPitch * .5f else pitch
+        val ty = if (fullBody) 1.0 else 1.5
         camera.lookAt(
-            (sin(cy) * cos(cp) * dist).toDouble(), 1.5 + sin(cp) * dist,
-            -2.3 + cos(cy) * cos(cp) * dist,
-            0.0, 1.5, -2.3, 0.0, 1.0, 0.0)
+            (sin(cy) * cos(cp) * dist).toDouble(), ty + sin(cp) * dist,
+            avatarZ.toDouble() + cos(cy) * cos(cp) * dist,
+            0.0, ty, avatarZ.toDouble(), 0.0, 1.0, 0.0)
         val s = screen ?: return
         if (!ui.isReadyToRender) return
         draw(s, width, height, time)
