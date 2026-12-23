@@ -10,6 +10,7 @@ class Marks(val xy: FloatArray, val seen: BooleanArray, val time: Long) // xy is
 class SkeletonView(context: Context) : View(context) {
     private var frame: Bitmap? = null
     private var marks: Marks? = null
+    var rate = 0
     private val bones = intArrayOf(11, 12, 11, 13, 13, 15, 12, 14, 14, 16, 11, 23, 12, 24, 23, 24,
         23, 25, 25, 27, 24, 26, 26, 28, 27, 31, 28, 32)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 7f; textSize = 34f }
@@ -57,6 +58,6 @@ class SkeletonView(context: Context) : View(context) {
         }
         paint.color = Color.YELLOW
         paint.setShadowLayer(6f, 0f, 0f, Color.BLACK)
-        c.drawText(status, 12f, height - 14f, paint)
+        c.drawText("$status  •  $rate/ث", 12f, height - 14f, paint)
     }
 }

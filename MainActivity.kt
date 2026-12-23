@@ -295,6 +295,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         val now = SystemClock.uptimeMillis()
         if (now - lastSkeleton > 80) {
             lastSkeleton = now
+            skeleton.rate = tracker?.rate ?: 0
             skeleton.show(tracker?.frame, tracker?.marks?.takeIf { now - it.time < 500 })
         }
         director.update(tracker?.pose?.takeIf { SystemClock.uptimeMillis() - it.time < 500 },

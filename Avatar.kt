@@ -51,6 +51,8 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
     private var waited = 0f
     private var sitTime = 0f
     private var lieTime = 0f
+    private val rules = HumanRules(engine.transformManager)
+    private var doubt = 0f // how long the camera has claimed an impossible turn
     private var crossed = false
     private val restWorld = HashMap<Int, FloatArray>()
 
@@ -164,7 +166,7 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         tm.setTransform(tm.getInstance(asset.root), m)
     }
 
-    private fun poseBody(pose: Pose?, sideways: Float, forward: Float, k: Float) {
+    private fun poseBody(pose: Pose?, sideways: Float, forward: Float, k: Float, faceSeen: Boolean) {
         val tm = engine.transformManager
         restLocal.forEach { (e, m) -> tm.setTransform(tm.getInstance(e), m) }
         // The body only changes place by walking there, at human speed.
@@ -231,7 +233,12 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
             tilt = across[1]
             // z was damped by .7 in the tracker; undo that for the turning angle
             val heading = if (tip > .05f) lieYaw else atan2(-across[2] / .7f, across[0])
-            bodyYaw += shortest(heading - bodyYaw) * k
+            var turn = shortest(heading - bodyYaw)
+            // nobody flips around in an instant: such a reading must persist before it is believed
+            if (abs(turn) > 1.6f && tip < .05f) { doubt += dt; if (doubt < .7f) turn = 0f } else doubt = 0f
+            bodyYaw += (turn * k).coerceIn(-3f * dt, 3f * dt)
+            // a visible face means the chest cannot be facing away
+            if (faceSeen && tip < .05f) bodyYaw = shortest(bodyYaw).coerceIn(-1.3f, 1.3f)
             if (seen(23, 24)) up = minus(mid(p(11), p(12)), mid(p(23), p(24)))
         }
         val y = blend("up", floatArrayOf(0f, 1f, 0f), unit(up), k)
@@ -406,6 +413,59 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         set(side + shiftX, rootY, depth + shiftZ)
     }
 
+    // Nothing passes through anything: hands against torso, head and each other, and leg against leg.
+    private fun separate() {
+        val x = floatArrayOf(cos(bodyYaw), 0f, -sin(bodyYaw))
+        val n = floatArrayOf(sin(bodyYaw), 0f, cos(bodyYaw))
+        fun move(joint: String, child: String, to: FloatArray) {
+            val e = joints[joint] ?: return
+            val from = position(joint) ?: return
+            val now = position(child) ?: return
+            val a = unit(minus(now, from)); val b = unit(minus(to, from))
+            val axis = cross(a, b)
+            val sine = sqrt(dot(axis, axis))
+            if (sine < 1e-4f) return
+            val r = FloatArray(16)
+            Matrix.setRotateM(r, 0, Math.toDegrees(atan2(sine, dot(a, b)).toDouble()).toFloat(), axis[0], axis[1], axis[2])
+            turn(e, r)
+            rules.remember(e)
+        }
+        fun outOfBall(joint: String, child: String, centre: FloatArray, radius: Float) {
+            val at = position(child) ?: return
+            val d = minus(at, centre)
+            if (sqrt(dot(d, d)) >= radius) return
+            val u = unit(d)
+            move(joint, child, FloatArray(3) { centre[it] + u[it] * radius })
+        }
+        fun outOfTorso(joint: String, child: String, rx: Float, rz: Float, side: Float) {
+            val at = position(child) ?: return
+            val hips = position("Hips") ?: return
+            val neck = position("Neck") ?: return
+            if (at[1] < hips[1] - .25f || at[1] > neck[1]) return
+            val d = minus(at, hips)
+            var u = dot(d, x) / rx
+            val v = dot(d, n) / rz
+            if (u * u + v * v >= 1f) return
+            if (u * u + v * v < .1f) u = side
+            val grow = 1f / sqrt(u * u + v * v)
+            val safe = FloatArray(3) { hips[it] + x[it] * u * grow * rx + n[it] * v * grow * rz }
+            safe[1] = at[1]
+            move(joint, child, safe)
+        }
+        for ((s, side) in listOf("Right" to -1f, "Left" to 1f)) {
+            outOfTorso("${s}Arm", "${s}ForeArm", .19f, .14f, side)
+            outOfTorso("${s}ForeArm", "${s}Hand", .23f, .18f, side)
+            outOfTorso("${s}ForeArm", "${s}HandMiddle1", .22f, .17f, side)
+            position("Head")?.let { h ->
+                outOfBall("${s}ForeArm", "${s}Hand", floatArrayOf(h[0], h[1] + .08f, h[2]), .17f)
+            }
+        }
+        position("LeftHand")?.let { outOfBall("RightForeArm", "RightHand", it, .11f) }
+        for ((joint, child) in listOf("UpLeg" to "Leg", "Leg" to "Foot")) {
+            position("Left$child")?.let { outOfBall("Right$joint", "Right$child", it, .13f) }
+        }
+    }
+
     fun headPosition() = position("Head")
 
     fun missing(wanted: Collection<String>) = wanted.filter { it != "_neutral" && it !in names }
@@ -469,7 +529,7 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
 
     fun apply(weights: Map<String, Float>, yaw: Float, pitch: Float, roll: Float,
               pose: Pose?, sideways: Float, z: Float, k: Float, faceSeen: Boolean) {
-        poseBody(pose, sideways, z, k)
+        poseBody(pose, sideways, z, k, faceSeen)
         val rm = engine.renderableManager
         for (m in meshes) {
             for (i in m.names.indices) m.weights[i] = weights[m.names[i]] ?: 0f
@@ -477,8 +537,12 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         }
         // the face gives the head's absolute direction; without it the head follows the body
         headAngle += shortest((if (faceSeen) yaw else bodyYaw) - headAngle) * k
-        joints["Neck"]?.let { turn(it, rotation(bodyYaw + shortest(headAngle - bodyYaw) * .35f, pitch * .35f, roll * .35f), headRest("Neck")) }
-        joints["Head"]?.let { turn(it, rotation(headAngle, pitch - (if (lieSide > 0f) .6f * tip else 0f), roll), headRest("Head")) }
+        val neckTurn = shortest(headAngle - bodyYaw).coerceIn(-1.2f, 1.2f) // about 70 degrees each way
+        joints["Neck"]?.let { turn(it, rotation(bodyYaw + neckTurn * .4f, pitch * .35f, roll * .35f), headRest("Neck")) }
+        joints["Head"]?.let { turn(it, rotation(bodyYaw + neckTurn, pitch - (if (lieSide > 0f) .6f * tip else 0f), roll), headRest("Head")) }
+        val dt = -ln((1f - k).coerceAtLeast(.001f)) / 14f
+        rules.constrain(joints, restLocal, dt)
+        separate()
         settle(k)
         asset.instance.animator.updateBoneMatrices()
     }

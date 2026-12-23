@@ -13,6 +13,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
@@ -45,6 +46,11 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
         private set
     @Volatile var marks: Marks? = null
         private set
+    private var count = 0
+    @Volatile var rate = 0 // body readings per second
+        private set
+    private var readings = 0
+    private var rateStart = 0L
     private var analysis: ImageAnalysis? = null
 
     init {
@@ -64,21 +70,24 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
         }
         executor.execute {
             runCatching {
-                val options = PoseLandmarker.PoseLandmarkerOptions.builder()
-                    .setBaseOptions(BaseOptions.builder().setModelAssetPath("pose_landmarker_full.task").build())
-                    .setRunningMode(RunningMode.LIVE_STREAM)
-                    .setNumPoses(1)
-                    .setResultListener { r, image -> onPose(r, image.width, image.height) }
-                    .setErrorListener { e -> report(e) }
-                    .build()
-                poseLandmarker = PoseLandmarker.createFromOptions(activity, options)
+                // the graphics chip is much faster; fall back to the processor if the phone refuses
+                fun create(delegate: Delegate) = PoseLandmarker.createFromOptions(activity,
+                    PoseLandmarker.PoseLandmarkerOptions.builder()
+                        .setBaseOptions(BaseOptions.builder().setModelAssetPath("pose_landmarker_full.task")
+                            .setDelegate(delegate).build())
+                        .setRunningMode(RunningMode.LIVE_STREAM)
+                        .setNumPoses(1)
+                        .setResultListener { r, image -> onPose(r, image.width, image.height) }
+                        .setErrorListener { e -> report(e) }
+                        .build())
+                poseLandmarker = runCatching { create(Delegate.GPU) }.getOrElse { create(Delegate.CPU) }
             }.onFailure { report(it) }
         }
         val future = ProcessCameraProvider.getInstance(activity)
         future.addListener({
             runCatching {
                 val size = ResolutionSelector.Builder().setResolutionStrategy(ResolutionStrategy(
-                    Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()
+                    Size(960, 540), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()
                 val a = ImageAnalysis.Builder()
                     .setResolutionSelector(size)
                     .setTargetRotation(rotation)
@@ -115,7 +124,8 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
             val y = (box[1].toInt() - side / 2).coerceIn(0, upright.height - side)
             Bitmap.createBitmap(upright, x, y, side, side)
         }
-        lm.detectAsync(BitmapImageBuilder(face).build(), now)
+        // the face every other frame leaves more time for the body
+        if (++count % 2 == 0) lm.detectAsync(BitmapImageBuilder(face).build(), now)
     }
 
     private fun onResult(r: FaceLandmarkerResult) {
@@ -133,6 +143,9 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
     private fun onPose(r: PoseLandmarkerResult, w: Int, h: Int) {
         val world = r.worldLandmarks().firstOrNull() ?: return
         val image = r.landmarks().firstOrNull() ?: return
+        readings++
+        val t = SystemClock.uptimeMillis()
+        if (t - rateStart >= 1000) { rate = readings; readings = 0; rateStart = t }
         marks = Marks(FloatArray(66) { if (it % 2 == 0) image[it / 2].x() else image[it / 2].y() },
             BooleanArray(33) { world[it].visibility().orElse(0f) > .5f }, SystemClock.uptimeMillis())
         fun px(i: Int) = image[i].x() * w
