@@ -1,17 +1,19 @@
 package com.studio.virtual
 
 import android.Manifest
-import android.app.Activity
+import androidx.activity.ComponentActivity
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.*
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.Toast
 import com.google.android.filament.*
 import com.google.android.filament.View
@@ -19,7 +21,7 @@ import com.google.android.filament.android.UiHelper
 import com.google.android.filament.gltfio.*
 import kotlin.math.*
 
-class MainActivity : Activity(), Choreographer.FrameCallback {
+class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     private lateinit var engine: Engine
     private lateinit var renderer: Renderer
     private lateinit var scene: Scene
@@ -37,8 +39,22 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
     private var uri: Uri? = null
 
     private var yaw = 0f
-    private var pitch = .2f
-    private var dist = 7f
+    private var pitch = .05f
+    private var dist = 2.6f
+
+    private var avatar: Avatar? = null
+    private var tracker: FaceTracker? = null
+    private val weights = HashMap<String, Float>()
+    private var headYaw = 0f
+    private var headPitch = 0f
+    private var headRoll = 0f
+    private var neutral: Face? = null       // head zero
+    private var baseline = emptyMap<String, Float>()
+    private var headCamera = false
+    private var checked = false
+    private var lastFrame = 0L
+    private var lastRecorded = 0L
+    private var voice = 0f
     private var lastX = 0f
     private var lastY = 0f
 
@@ -72,7 +88,7 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
 
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
-                dist = (dist / d.scaleFactor).coerceIn(2f, 9f)
+                dist = (dist / d.scaleFactor).coerceIn(.8f, 6f)
                 return true
             }
         })
@@ -92,8 +108,89 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
         button.setOnClickListener { if (recorder == null) start() else stop() }
         val root = FrameLayout(this)
         root.addView(surface)
-        root.addView(button, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+        val bar = LinearLayout(this)
+        bar.addView(button)
+        bar.addView(Button(this).apply {
+            text = "معايرة"
+            setOnClickListener {
+                tracker?.latest?.let { neutral = it; baseline = it.scores }
+            }
+        })
+        bar.addView(Button(this).apply {
+            text = "كاميرا الرأس: لا"
+            setOnClickListener {
+                headCamera = !headCamera
+                text = if (headCamera) "كاميرا الرأس: نعم" else "كاميرا الرأس: لا"
+            }
+        })
+        root.addView(bar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
         setContentView(root)
+
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startTracking()
+        else requestPermissions(arrayOf(Manifest.permission.CAMERA), 2)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun displayRotation() = windowManager.defaultDisplay.rotation
+
+    private fun message(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+
+    private fun startTracking() {
+        tracker = FaceTracker(this, displayRotation()) { message("خطأ التتبع: $it") }
+    }
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        if (code == 2 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startTracking()
+    }
+
+    override fun onDestroy() {
+        tracker?.close()
+        super.onDestroy()
+    }
+
+    private fun animate(time: Long) {
+        val a = avatar ?: return
+        val dt = if (lastFrame == 0L) .016f else ((time - lastFrame) / 1e9f).coerceIn(0f, .1f)
+        lastFrame = time
+        tracker?.setRotation(displayRotation())
+        val face = tracker?.latest?.takeIf { SystemClock.uptimeMillis() - it.time < 500 }
+        if (face != null && neutral == null) neutral = face
+        if (face != null && !checked) {
+            checked = true
+            val missing = a.missing(face.scores.keys)
+            if (missing.isNotEmpty()) message("تعابير ناقصة (${missing.size}): ${missing.joinToString()}")
+            if (!a.hasHead) message("عظم الرأس غير موجود")
+        }
+        val k = 1f - exp(-dt * 25f)
+        face?.scores?.forEach { (name, score) ->
+            val base = (baseline[name] ?: 0f).coerceAtMost(.8f)
+            val target = ((score - base) / (1f - base)).coerceIn(0f, 1f)
+            // mirror: the user's left drives the character's right
+            val key = when {
+                name.endsWith("Left") -> name.dropLast(4) + "Right"
+                name.endsWith("Right") -> name.dropLast(5) + "Left"
+                else -> name
+            }
+            val old = weights[key] ?: 0f
+            weights[key] = old + (target - old) * k
+        }
+        if (face == null) weights.keys.forEach { weights[it] = weights[it]!! * (1f - k * .3f) }
+
+        val zero = neutral
+        val yaw = if (face != null && zero != null) -(face.yaw - zero.yaw) else 0f
+        val pitch = if (face != null && zero != null) face.pitch - zero.pitch else 0f
+        val roll = if (face != null && zero != null) -(face.roll - zero.roll) else 0f
+        headYaw += (yaw.coerceIn(-.8f, .8f) - headYaw) * k
+        headPitch += (pitch.coerceIn(-.5f, .5f) - headPitch) * k
+        headRoll += (roll.coerceIn(-.5f, .5f) - headRoll) * k
+
+        // microphone level (only while recording) as a lip-sync boost
+        val level = recorder?.let { runCatching { it.maxAmplitude }.getOrDefault(0) / 32767f } ?: 0f
+        voice += (((level - .05f) * 2f).coerceIn(0f, .5f) - voice) * k
+        val jaw = weights["jawOpen"] ?: 0f
+        val shown = if (voice > jaw) HashMap(weights).apply { put("jawOpen", voice) } else weights
+        a.apply(shown, headYaw, headPitch, headRoll)
     }
 
     private fun buildScene() {
@@ -102,6 +199,9 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
         ResourceLoader(engine).loadResources(asset)
         asset.releaseSourceData()
         scene.addEntities(asset.entities)
+
+        runCatching { avatar = Avatar(this, engine, scene, loader) }
+            .onFailure { message("تعذر تحميل الشخصية: ${it.message}") }
 
         val sun = EntityManager.get().create()
         LightManager.Builder(LightManager.Type.SUN)
@@ -126,14 +226,19 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
 
     override fun doFrame(time: Long) {
         Choreographer.getInstance().postFrameCallback(this)
+        animate(time)
+        val cy = if (headCamera) yaw + headYaw * .8f else yaw
+        val cp = if (headCamera) pitch - headPitch * .5f else pitch
         camera.lookAt(
-            (sin(yaw) * cos(pitch) * dist).toDouble(), 1.2 + sin(pitch) * dist,
-            -1.0 + cos(yaw) * cos(pitch) * dist,
-            0.0, 1.2, -1.0, 0.0, 1.0, 0.0)
+            (sin(cy) * cos(cp) * dist).toDouble(), 1.5 + sin(cp) * dist,
+            -2.3 + cos(cy) * cos(cp) * dist,
+            0.0, 1.5, -2.3, 0.0, 1.0, 0.0)
         val s = screen ?: return
         if (!ui.isReadyToRender) return
         draw(s, width, height, time)
-        recordChain?.let { draw(it, 1920, 1080, time) }
+        recordChain?.let {
+            if (time - lastRecorded >= 32_000_000L) { lastRecorded = time; draw(it, 1280, 720, time) }
+        }
     }
 
     private fun start() {
@@ -156,9 +261,9 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            r.setVideoSize(1920, 1080)
+            r.setVideoSize(1280, 720)
             r.setVideoFrameRate(30)
-            r.setVideoEncodingBitRate(16_000_000)
+            r.setVideoEncodingBitRate(8_000_000)
             r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
             r.setAudioSamplingRate(48000)
             r.setAudioEncodingBitRate(192_000)
