@@ -26,6 +26,9 @@ jobs:
           mkdir -p src/main/java
           cp *.kt src/main/java/
           cp AndroidManifest.xml src/main/
+          mkdir -p src/main/assets
+          curl -fL --retry 3 -o src/main/assets/avatar.glb "https://huggingface.co/wmghf2023/3d-figure-app-assets/resolve/main/rpm_fullbody.glb"
+          curl -fL --retry 3 -o src/main/assets/face_landmarker.task "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
           gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with: { name: studio-apk, path: build/outputs/apk/debug/*.apk }
