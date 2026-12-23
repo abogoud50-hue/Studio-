@@ -40,7 +40,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
 
     private var yaw = 0f
     private var pitch = .05f
-    private var dist = 3.9f
+    private var dist = 4.3f
 
     private var avatar: Avatar? = null
     private var tracker: FaceTracker? = null
@@ -56,10 +56,14 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     private var zeroDepth = 0f
     private var walkX = 0f
     private var walkZ = 0f
+    private var camYaw = 0f
+    private var camPitch = 0f
     private val avatarZ get() = if (fullBody) .2f else -2.3f
     private var checked = false
     private var lastFrame = 0L
     private var lastRecorded = 0L
+    private var recordWidth = 1280
+    private var recordHeight = 720
     private var voice = 0f
     private var lastX = 0f
     private var lastY = 0f
@@ -137,11 +141,11 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
             text = "العرض: كامل"
             setOnClickListener {
                 fullBody = !fullBody
-                dist = if (fullBody) 3.9f else 2.6f
+                dist = if (fullBody) 4.3f else 2.6f
                 text = if (fullBody) "العرض: كامل" else "العرض: الطاولة"
             }
         })
-        root.addView(bar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+        root.addView(android.widget.HorizontalScrollView(this).apply { addView(bar) }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
         setContentView(root)
 
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startTracking()
@@ -214,8 +218,8 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         if (body != null && body.walking) {
             if (zeroDepth == 0f) { zeroX = body.x; zeroDepth = body.depth }
             // stepping toward the phone brings the character toward the viewer
-            walkX = (body.x - zeroX).coerceIn(-2f, 2f)
-            walkZ = (zeroDepth - body.depth).coerceIn(-1.2f, 1.5f)
+            walkX = (body.x - zeroX).coerceIn(if (width < height) -.7f else -2f, if (width < height) .7f else 2f)
+            walkZ = (zeroDepth - body.depth).coerceIn(-1.2f, .7f)
         }
         val x = if (fullBody) walkX else 0f
         val z = avatarZ + if (fullBody) walkZ else 0f
@@ -256,8 +260,15 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     override fun doFrame(time: Long) {
         Choreographer.getInstance().postFrameCallback(this)
         animate(time)
-        val cy = if (headCamera) yaw - headYaw * .8f else yaw
-        val cp = if (headCamera) pitch + headPitch * .5f else pitch
+        // small tremors are ignored, larger turns are followed gently
+        fun settle(now: Float, goal: Float): Float {
+            val gap = goal - now
+            return if (abs(gap) < .04f) now else now + (gap - sign(gap) * .04f) * .05f
+        }
+        camYaw = settle(camYaw, headYaw)
+        camPitch = settle(camPitch, headPitch)
+        val cy = if (headCamera) yaw - camYaw * .8f else yaw
+        val cp = if (headCamera) pitch + camPitch * .5f else pitch
         val ty = if (fullBody) 1.0 else 1.5
         camera.lookAt(
             (sin(cy) * cos(cp) * dist).toDouble(), ty + sin(cp) * dist,
@@ -267,7 +278,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         if (!ui.isReadyToRender) return
         draw(s, width, height, time)
         recordChain?.let {
-            if (time - lastRecorded >= 32_000_000L) { lastRecorded = time; draw(it, 1280, 720, time) }
+            if (time - lastRecorded >= 32_000_000L) { lastRecorded = time; draw(it, recordWidth, recordHeight, time) }
         }
     }
 
@@ -291,7 +302,9 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            r.setVideoSize(1280, 720)
+            recordWidth = if (height > width) 720 else 1280
+            recordHeight = if (height > width) 1280 else 720
+            r.setVideoSize(recordWidth, recordHeight)
             r.setVideoFrameRate(30)
             r.setVideoEncodingBitRate(8_000_000)
             r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)

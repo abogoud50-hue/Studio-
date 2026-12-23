@@ -33,6 +33,11 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
     private var poseLandmarker: PoseLandmarker? = null
     @Volatile private var headBox: FloatArray? = null // nose x, nose y, size in pixels
     @Volatile private var headTime = 0L
+    private val points = Array(99) { OneEuro(1.2f, 1.5f) }
+    private val roomX = OneEuro(.6f, .5f)
+    private val roomDepth = OneEuro(.4f, .3f)
+    private var lastPose = 0L
+    private var ground = Float.NaN // image row of the ankles when standing
     private var analysis: ImageAnalysis? = null
 
     init {
@@ -53,7 +58,7 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
         executor.execute {
             runCatching {
                 val options = PoseLandmarker.PoseLandmarkerOptions.builder()
-                    .setBaseOptions(BaseOptions.builder().setModelAssetPath("pose_landmarker_full.task").build())
+                    .setBaseOptions(BaseOptions.builder().setModelAssetPath("pose_landmarker_lite.task").build())
                     .setRunningMode(RunningMode.LIVE_STREAM)
                     .setNumPoses(1)
                     .setResultListener { r, image -> onPose(r, image.width, image.height) }
@@ -131,12 +136,36 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
             (world[11].y() + world[12].y() - world[23].y() - world[24].y()) / 2)
         val scale = meters / torso.coerceAtLeast(1f) // meters per pixel
         val located = intArrayOf(11, 12, 23, 24).all { world[it].visibility().orElse(0f) > .5f }
+        val dt = ((headTime - lastPose) / 1000f).coerceAtLeast(.001f)
+        lastPose = headTime
+        val feet = world[27].visibility().orElse(0f) > .5f && world[28].visibility().orElse(0f) > .5f
+        var height = 1f
+        var jump = 0f
+        var reach = 0f // how far the ankles are from under the hips, in leg lengths
+        if (feet) {
+            fun bone(a: Int, b: Int): Float {
+                val x = world[a].x() - world[b].x(); val y = world[a].y() - world[b].y(); val z = world[a].z() - world[b].z()
+                return kotlin.math.sqrt(x * x + y * y + z * z)
+            }
+            val leg = (bone(23, 25) + bone(25, 27) + bone(24, 26) + bone(26, 28)) / 2
+            val ankles = (py(27) + py(28)) / 2
+            val hips = (py(23) + py(24)) / 2
+            height = ((ankles - hips) * scale / leg.coerceAtLeast(.3f) / .93f).coerceIn(0f, 1f)
+            reach = hypot((world[27].x() + world[28].x()) / 2, (world[27].z() + world[28].z()) / 2) / leg.coerceAtLeast(.3f)
+            if (ground.isNaN()) ground = ankles
+            val lift = (ground - ankles) * scale
+            // a jump raises both feet quickly; slow changes are just walking nearer or farther
+            if (lift > .07f && height > .7f && lift < .8f) jump = lift
+            ground += (ankles - ground) * (if (jump > 0f) .02f else .15f)
+        }
         pose = Pose(
-            Array(33) { floatArrayOf(-world[it].x(), -world[it].y(), -world[it].z() * .7f) },
-            BooleanArray(33) { world[it].visibility().orElse(0f) > .5f },
-            -((px(23) + px(24)) / 2 - w / 2f) * scale,
-            max(w, h) * .8f * scale, // typical front camera focal length
+            Array(33) { floatArrayOf(points[it * 3].filter(-world[it].x(), dt), points[it * 3 + 1].filter(-world[it].y(), dt),
+                points[it * 3 + 2].filter(-world[it].z() * .7f, dt)) },
+            BooleanArray(33) { world[it].visibility().orElse(0f) > if (it >= 25) .3f else .5f },
+            roomX.filter(-((px(23) + px(24)) / 2 - w / 2f) * scale, dt),
+            roomDepth.filter(max(w, h) * .8f * scale, dt), // typical front camera focal length
             located,
+            height, jump, reach,
             headTime)
     }
 
