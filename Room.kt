@@ -6,18 +6,11 @@ import java.nio.ByteOrder
 // Builds the room as an in-memory GLB: one cube, scaled and coloured per node.
 object Room {
     // x, y, z, width, height, depth, r, g, b (linear)
-    private val boxes = listOf(
-        floatArrayOf(0f, -.05f, 0f, 10f, .1f, 8f, .25f, .13f, .07f),
-        floatArrayOf(0f, 2f, -4f, 10f, 4f, .1f, .07f, .10f, .20f),
-        floatArrayOf(-5f, 2f, 0f, .1f, 4f, 8f, .09f, .13f, .24f),
-        floatArrayOf(5f, 2f, 0f, .1f, 4f, 8f, .09f, .13f, .24f),
-        floatArrayOf(0f, .02f, -1.5f, 4f, .02f, 3f, .18f, .03f, .22f),
-        floatArrayOf(0f, .8f, -1.6f, 1.8f, .08f, .8f, .15f, .07f, .03f),
-        floatArrayOf(-.8f, .4f, -1.6f, .08f, .8f, .7f, .02f, .02f, .03f),
-        floatArrayOf(.8f, .4f, -1.6f, .08f, .8f, .7f, .02f, .02f, .03f),
-        floatArrayOf(-2.6f, 2f, -3.9f, 2f, 1.2f, .08f, .01f, .05f, .30f),
-        floatArrayOf(2.8f, 1f, -3.7f, 1.2f, 2f, .35f, .20f, .11f, .05f)
-    )
+    // Shared with the web preview: x, y, z, width, height, depth, r, g, b
+    private val boxes by lazy {
+        val a = org.json.JSONArray(Room::class.java.getResource("/room.json")!!.readText())
+        List(a.length()) { i -> FloatArray(9) { a.getJSONArray(i).getDouble(it).toFloat() } }
+    }
 
     fun glb(): ByteBuffer {
         val faces = arrayOf(

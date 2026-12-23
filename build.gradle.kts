@@ -2,6 +2,8 @@ plugins {
     id("com.android.application") version "8.7.3"
     id("org.jetbrains.kotlin.android") version "2.0.21"
 }
+file("room.json").copyTo(file("src/main/resources/room.json"), overwrite = true)
+
 android {
     namespace = "com.studio.virtual"
     compileSdk = 35

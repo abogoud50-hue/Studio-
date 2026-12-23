@@ -1,0 +1,22 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{margin:0;overflow:hidden;touch-action:none}</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as T from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+const r = new T.WebGLRenderer({antialias:true});
+r.setSize(innerWidth, innerHeight); r.shadowMap.enabled = true; r.toneMapping = T.ACESFilmicToneMapping;
+document.body.append(r.domElement);
+const scene = new T.Scene(); scene.background = new T.Color(0x10141d);
+const cam = new T.PerspectiveCamera(45, innerWidth/innerHeight, .1, 100);
+cam.position.set(0, 2.6, 5.9);
+const c = new OrbitControls(cam, r.domElement); c.target.set(0, 1.2, -1); c.update();
+const sun = new T.DirectionalLight(0xfff2e0, 2); sun.position.set(4, 8, 4.5); sun.castShadow = true;
+scene.add(sun, new T.AmbientLight(0xccd9ff, 1));
+const rows = await (await fetch('room.json?' + Date.now())).json();
+for (const [x,y,z,w,h,d,R,G,B] of rows) {
+  const m = new T.Mesh(new T.BoxGeometry(w,h,d), new T.MeshStandardMaterial({color:new T.Color(R,G,B), roughness:.7}));
+  m.position.set(x,y,z); m.castShadow = m.receiveShadow = true; scene.add(m);
+}
+r.setAnimationLoop(() => r.render(scene, cam));
+</script>
