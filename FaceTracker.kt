@@ -33,11 +33,18 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
     private var poseLandmarker: PoseLandmarker? = null
     @Volatile private var headBox: FloatArray? = null // nose x, nose y, size in pixels
     @Volatile private var headTime = 0L
-    private val points = Array(99) { OneEuro(1.2f, 1.5f) }
+    private val points = Array(99) { OneEuro(1.5f, 4f) }
     private val roomX = OneEuro(.6f, .5f)
     private val roomDepth = OneEuro(.4f, .3f)
     private var lastPose = 0L
-    private var ground = Float.NaN // image row of the ankles when standing
+    private var lastAnkles = 0f
+    private var lastHips = 0f
+    private var lastScale = 0f
+    private var lastFeet = 0L
+    @Volatile var frame: Bitmap? = null
+        private set
+    @Volatile var marks: Marks? = null
+        private set
     private var analysis: ImageAnalysis? = null
 
     init {
@@ -58,7 +65,7 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
         executor.execute {
             runCatching {
                 val options = PoseLandmarker.PoseLandmarkerOptions.builder()
-                    .setBaseOptions(BaseOptions.builder().setModelAssetPath("pose_landmarker_lite.task").build())
+                    .setBaseOptions(BaseOptions.builder().setModelAssetPath("pose_landmarker_full.task").build())
                     .setRunningMode(RunningMode.LIVE_STREAM)
                     .setNumPoses(1)
                     .setResultListener { r, image -> onPose(r, image.width, image.height) }
@@ -97,6 +104,8 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
         val m = Matrix().apply { postRotate(it.imageInfo.rotationDegrees.toFloat()) }
         val upright = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true)
         val now = SystemClock.uptimeMillis()
+        val small = 360f / maxOf(upright.width, upright.height)
+        frame = Bitmap.createScaledBitmap(upright, (upright.width * small).toInt(), (upright.height * small).toInt(), true)
         poseLandmarker?.detectAsync(BitmapImageBuilder(upright).build(), now)
         // Standing far away the face is tiny: crop around the head found by the pose model.
         val box = headBox?.takeIf { now - headTime < 500 }
@@ -124,6 +133,8 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
     private fun onPose(r: PoseLandmarkerResult, w: Int, h: Int) {
         val world = r.worldLandmarks().firstOrNull() ?: return
         val image = r.landmarks().firstOrNull() ?: return
+        marks = Marks(FloatArray(66) { if (it % 2 == 0) image[it / 2].x() else image[it / 2].y() },
+            BooleanArray(33) { world[it].visibility().orElse(0f) > .5f }, SystemClock.uptimeMillis())
         fun px(i: Int) = image[i].x() * w
         fun py(i: Int) = image[i].y() * h
         val shoulders = hypot(px(11) - px(12), py(11) - py(12))
@@ -152,11 +163,14 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
             val hips = (py(23) + py(24)) / 2
             height = ((ankles - hips) * scale / leg.coerceAtLeast(.3f) / .93f).coerceIn(0f, 1f)
             reach = hypot((world[27].x() + world[28].x()) / 2, (world[27].z() + world[28].z()) / 2) / leg.coerceAtLeast(.3f)
-            if (ground.isNaN()) ground = ankles
-            val lift = (ground - ankles) * scale
-            // a jump raises both feet quickly; slow changes are just walking nearer or farther
-            if (lift > .07f && height > .7f && lift < .8f) jump = lift
-            ground += (ankles - ground) * (if (jump > 0f) .02f else .15f)
+            // A jump is hips and ankles shooting up together while the distance stays the same.
+            val now = SystemClock.uptimeMillis()
+            val step = (now - lastFeet) / 1000f
+            if (step in .01f..(.2f) && kotlin.math.abs(scale - lastScale) < scale * .08f && height > .75f) {
+                val rise = min((lastAnkles - ankles) * scale / step, (lastHips - hips) * scale / step)
+                if (rise > .7f) jump = min(rise * 1.3f, 2.4f)
+            }
+            lastAnkles = ankles; lastHips = hips; lastScale = scale; lastFeet = now
         }
         pose = Pose(
             Array(33) { floatArrayOf(points[it * 3].filter(-world[it].x(), dt), points[it * 3 + 1].filter(-world[it].y(), dt),

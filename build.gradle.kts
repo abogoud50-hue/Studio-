@@ -31,9 +31,9 @@ dependencies {
     implementation("com.google.mediapipe:tasks-vision:0.10.29")
 }
 
-val poseModel = file("src/main/assets/pose_landmarker_lite.task")
+val poseModel = file("src/main/assets/pose_landmarker_full.task")
 if (!poseModel.exists()) {
     poseModel.parentFile.mkdirs()
-    uri("https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task")
+    uri("https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task")
         .toURL().openStream().use { input -> poseModel.outputStream().use { input.copyTo(it) } }
 }

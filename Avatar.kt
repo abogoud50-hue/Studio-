@@ -36,10 +36,21 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
     private var walk = 0f
     private var phase = 0f
     private var crouch = 1f
-    private var air = 0f
+    private var takeoff = 0f
+    private var rootY = 0f
+    private var fall = 0f // vertical speed
+    private var shiftX = 0f
+    private var shiftZ = 0f
     private var sit = 0f  // 1 = sitting on the floor
     private var lie = 0f  // 1 = lying on the belly
     private var lieYaw = 0f
+    private var lieSide = 1f // 1 on the belly, -1 on the back
+    private var tip = 0f // how far the body is tipped over
+    private var posture = 0 // 0 standing, 1 sitting on the floor, 2 lying
+    private var wanted = 0
+    private var waited = 0f
+    private var sitTime = 0f
+    private var lieTime = 0f
     private var crossed = false
     private val restWorld = HashMap<Int, FloatArray>()
 
@@ -160,7 +171,7 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         val dt = -ln((1f - k).coerceAtLeast(.001f)) / 14f
         val dx = sideways - side; val dz = forward - depth
         val distance = sqrt(dx * dx + dz * dz)
-        if (sit > .3f || lie > .3f) walking = false
+        if (posture != 0 || sit > .05f || lie > .05f) walking = false
         else if (distance > .22f) walking = true else if (distance < .05f) walking = false
         var move = floatArrayOf(0f, 0f, 0f)
         if (walking && distance > 0f) {
@@ -172,23 +183,37 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         walk += ((if (walking) 1f else 0f) - walk) * k * .6f
         place(side, 0f, depth)
         fun seen(vararg i: Int) = pose != null && i.all { pose.visible[it] }
-        var lying = false
-        var sitting = false
+        // A posture must be held half a second, then a fixed-length animation plays. No half-collapsed blends.
+        var seenPosture = posture
         if (pose != null && seen(11, 12, 23, 24)) {
             val q = pose.points
             val trunk = unit(minus(mid(q[11], q[12]), mid(q[23], q[24])))
-            lying = trunk[1] < .45f && pose.height < .6f
-            sitting = !lying && (pose.height < .2f || (pose.height < .45f && pose.reach > .5f))
-            if (lying) lieYaw += shortest(atan2(trunk[0], trunk[2]) - lieYaw) * k
-            if (sitting) crossed = pose.reach < .4f
+            seenPosture = when {
+                trunk[1] < .45f && pose.height < .6f -> 2
+                pose.height < .2f || (pose.height < .45f && pose.reach > .5f) -> 1
+                else -> 0
+            }
+            if (seenPosture == 2) {
+                if (lieTime == 0f) lieSide = if (cross(minus(q[12], q[11]), trunk)[1] > 0f) -1f else 1f
+                lieYaw += shortest(atan2(trunk[0] * lieSide, trunk[2] * lieSide) - lieYaw) * k
+            }
+            if (seenPosture == 1) crossed = pose.reach < .4f
         }
-        lie += ((if (lying) 1f else 0f) - lie) * k * .4f
-        sit += ((if (sitting) 1f else 0f) - sit) * k * .4f
+        if (seenPosture != wanted) { wanted = seenPosture; waited = 0f } else waited += dt
+        if (waited > .5f) posture = wanted
+        fun toward(now: Float, on: Boolean, seconds: Float) =
+            if (on) min(1f, now + dt / seconds) else max(0f, now - dt / seconds)
+        fun ease(t: Float) = t.coerceIn(0f, 1f).let { it * it * (3f - 2f * it) }
+        sitTime = toward(sitTime, posture == 1, 1.4f)
+        lieTime = toward(lieTime, posture == 2, 1.8f)
+        sit = ease(sitTime)
+        lie = ease(lieTime)
+        tip = ease((lieTime - .35f) / .65f)
         // while lying, read the limbs as if the person were upright; settle() tips the whole body over
         val upright = FloatArray(16)
         Matrix.setIdentityM(upright, 0)
         Matrix.rotateM(upright, 0, Math.toDegrees(lieYaw.toDouble()).toFloat(), 0f, 1f, 0f)
-        Matrix.rotateM(upright, 0, -90f * lie, 1f, 0f, 0f)
+        Matrix.rotateM(upright, 0, -90f * tip * lieSide, 1f, 0f, 0f)
         Matrix.rotateM(upright, 0, -Math.toDegrees(lieYaw.toDouble()).toFloat(), 0f, 1f, 0f)
         val points = pose?.points?.map { q ->
             val out = FloatArray(4)
@@ -205,7 +230,7 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
             val across = unit(minus(p(12), p(11)))
             tilt = across[1]
             // z was damped by .7 in the tracker; undo that for the turning angle
-            val heading = if (lie > .5f) lieYaw else atan2(-across[2] / .7f, across[0])
+            val heading = if (tip > .05f) lieYaw else atan2(-across[2] / .7f, across[0])
             bodyYaw += shortest(heading - bodyYaw) * k
             if (seen(23, 24)) up = minus(mid(p(11), p(12)), mid(p(23), p(24)))
         }
@@ -229,7 +254,7 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         }
 
         crouch += ((pose?.height ?: 1f) - crouch) * k
-        air += ((pose?.jump ?: 0f) - air) * (k * 2f).coerceAtMost(1f)
+        takeoff = pose?.jump ?: 0f
         fun segment(joint: String, child: String, from: Int, to: Int) =
             aim(joint, child, if (seen(from, to)) minus(p(to), p(from)) else null, k)
         // pushes the end of a limb out of the torso
@@ -252,7 +277,13 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         }
         fun arm(s: String, i: Int) {
             val outward = if (s == "Right") -1f else 1f
-            segment("${s}Arm", "${s}ForeArm", 11 + i, 13 + i)
+            val tracked = if (seen(11 + i, 13 + i)) unit(minus(p(13 + i), p(11 + i)))
+                else floatArrayOf(x[0] * outward * .2f, -1f, x[2] * outward * .2f)
+            val swing = sin(phase + if (s == "Right") PI.toFloat() else 0f) * .4f
+            val swung = floatArrayOf(move[0] * swing + x[0] * outward * .15f, -1f, move[2] * swing + x[2] * outward * .15f)
+            // a raised hand keeps following the person even while walking
+            val blend = if (seen(15 + i, 13 + i) && p(15 + i)[1] > p(13 + i)[1]) 0f else walk * .8f
+            aim("${s}Arm", "${s}ForeArm", FloatArray(3) { tracked[it] + (swung[it] - tracked[it]) * blend }, k)
             keepOut("${s}Arm", "${s}ForeArm", .19f, .14f, outward)
             val upper = position("${s}ForeArm")?.let { e -> position("${s}Arm")?.let { minus(e, it) } }
             aim("${s}ForeArm", "${s}Hand", if (upper != null && seen(13 + i, 15 + i))
@@ -265,7 +296,7 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         fun leg(s: String, i: Int, beat: Float) {
             val outward = if (s == "Right") -1f else 1f
             val swing = sin(beat) * .45f
-            val bend = max(0f, cos(beat)) * .8f
+            val bend = max(0f, cos(beat)) * 1.1f + .08f
             fun part(joint: String, child: String, from: Int, to: Int, knee: Float) {
                 var target = floatArrayOf(x[0] * outward * .04f, -1f, x[2] * outward * .04f)
                 if (seen(from, to)) {
@@ -277,7 +308,7 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
                 }
                 val step = floatArrayOf(move[0] * swing - n[0] * knee, -1f, move[2] * swing - n[2] * knee)
                 // squatting and sitting come from how low the hips are, which one camera measures reliably
-                val bent = ((.95f - crouch) / .15f).coerceIn(0f, 1f) * (1f - walk) * (1f - lie) * (1f - sit)
+                val bent = ((.86f - crouch) / .15f).coerceIn(0f, 1f) * (1f - walk) * (1f - lie) * (1f - sit)
                 if (bent > 0f && seen(23, 24)) {
                     val thigh = acos((2f * crouch - 1f).coerceIn(0f, 1f))
                     val shin = -acos((2f * crouch).coerceIn(.3f, 1f))
@@ -286,13 +317,28 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
                         x[2] * outward * .15f + n[2] * sin(angle))
                     target = FloatArray(3) { target[it] + (low[it] - target[it]) * bent }
                 }
-                // on the floor: thighs forward, shins stretched out or folded in
-                if (sit > 0f) {
-                    val o = if (crossed) .8f else .2f
-                    val floorPose = if (crossed && joint.endsWith("Leg") && !joint.endsWith("UpLeg"))
-                        floatArrayOf(-x[0] * outward - n[0] * .4f, -.05f, -x[2] * outward - n[2] * .4f)
-                    else floatArrayOf(x[0] * outward * o + n[0], 0f, x[2] * outward * o + n[2])
-                    target = FloatArray(3) { target[it] + (floorPose[it] - target[it]) * sit }
+                val thighBone = joint.endsWith("UpLeg")
+                // leg direction in the forward/down plane: 0 = straight down, 90 = forward
+                fun at(degrees: Float): FloatArray {
+                    val r = Math.toRadians(degrees.toDouble()).toFloat()
+                    return floatArrayOf(x[0] * outward * .1f + n[0] * sin(r), -cos(r), x[2] * outward * .1f + n[2] * sin(r))
+                }
+                if (sitTime > 0f) { // squat down first, then sit and stretch the legs
+                    val down = ease(sitTime * 2f)
+                    val out = ease(sitTime * 2f - 1f)
+                    var key = at(if (thighBone) 92f * down else -50f * down + 135f * out)
+                    if (crossed && !thighBone) {
+                        val folded = floatArrayOf(-x[0] * outward - n[0] * .4f, -.05f, -x[2] * outward - n[2] * .4f)
+                        key = FloatArray(3) { key[it] + (folded[it] - key[it]) * out }
+                    } else if (crossed) key = FloatArray(3) { key[it] + x[it] * outward * .7f * out }
+                    val w = ease(sitTime * 4f)
+                    target = FloatArray(3) { target[it] + (key[it] - target[it]) * w }
+                }
+                if (lieTime > 0f) { // kneel, then lower the body and straighten out
+                    val kneel = sin(PI.toFloat() * lieTime)
+                    val key = at(if (thighBone) 10f * kneel else -85f * kneel)
+                    val w = ease(lieTime * 4f)
+                    target = FloatArray(3) { target[it] + (key[it] - target[it]) * w }
                 }
                 var wanted = FloatArray(3) { target[it] + (step[it] - target[it]) * walk }
                 val down = floatArrayOf(0f, -1f, 0f)
@@ -315,33 +361,52 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         leg("Right", 0, phase); leg("Left", 1, phase + PI.toFloat())
         // feet stay parallel to the floor and turn with the body
         for (name in listOf("LeftFoot", "RightFoot")) joints[name]?.let { foot ->
-            restWorld[foot]?.let { turn(foot, rotation(bodyYaw, 0f, 0f), it) }
+            restWorld[foot]?.let { if (sit < .5f && lie < .3f) turn(foot, rotation(bodyYaw, 0f, 0f), it) }
         }
     }
 
     private fun headRest(name: String) = (if (name == "Head") head else neck)!!.rest
 
     // Tips the body over when lying, then rests its lowest part on the floor.
-    private fun settle() {
+    private fun settle(k: Float) {
         val tm = engine.transformManager
         val yaw = Math.toDegrees(lieYaw.toDouble()).toFloat()
         val m = FloatArray(16)
-        fun set(y: Float) {
+        fun set(x: Float, y: Float, z: Float) {
             Matrix.setIdentityM(m, 0)
-            Matrix.translateM(m, 0, side, y, depth)
+            Matrix.translateM(m, 0, x, y, z)
             Matrix.rotateM(m, 0, yaw, 0f, 1f, 0f)
             Matrix.translateM(m, 0, 0f, 1f, 0f)
-            Matrix.rotateM(m, 0, 90f * lie, 1f, 0f, 0f)
+            Matrix.rotateM(m, 0, 90f * tip * lieSide, 1f, 0f, 0f)
             Matrix.translateM(m, 0, 0f, -1f, 0f)
             Matrix.rotateM(m, 0, -yaw, 0f, 1f, 0f)
             tm.setTransform(tm.getInstance(asset.root), m)
         }
-        set(0f)
+        set(side, 0f, depth)
         val thickness = mapOf("LeftFoot" to floor, "RightFoot" to floor, "LeftLeg" to .07f, "RightLeg" to .07f,
             "Hips" to .12f, "Spine2" to .13f, "Head" to .11f, "LeftHand" to .04f, "RightHand" to .04f)
-        val lowest = thickness.mapNotNull { (name, t) -> position(name)?.let { it[1] - t } }.minOrNull() ?: 0f
-        set(air - lowest)
+        val rest = -(thickness.mapNotNull { (name, t) -> position(name)?.let { it[1] - t } }.minOrNull() ?: 0f)
+
+        // weight: the body balances over whichever feet are on the floor
+        val feet = listOfNotNull(position("LeftFoot"), position("RightFoot"))
+        val low = feet.minOfOrNull { it[1] } ?: 0f
+        val support = feet.filter { it[1] < low + .06f }
+        val planted = !walking && sit < .3f && lie < .3f && support.isNotEmpty()
+        val wantX = if (planted) (side - support.map { it[0] }.average().toFloat()).coerceIn(-.25f, .25f) else 0f
+        val wantZ = if (planted) (depth - support.map { it[2] }.average().toFloat()).coerceIn(-.25f, .25f) else 0f
+        shiftX += (wantX - shiftX) * k * .5f
+        shiftZ += (wantZ - shiftZ) * k * .5f
+
+        // gravity: falls at 9.8 m/s², never sinks into the floor
+        val dt = -ln((1f - k).coerceAtLeast(.001f)) / 14f
+        if (takeoff > 0f && rootY <= rest + .02f && fall <= 0f && sit < .3f && lie < .3f) fall = takeoff
+        fall -= 9.8f * dt
+        rootY += fall * dt
+        if (rootY <= rest) { rootY = rest; fall = 0f }
+        set(side + shiftX, rootY, depth + shiftZ)
     }
+
+    fun headPosition() = position("Head")
 
     fun missing(wanted: Collection<String>) = wanted.filter { it != "_neutral" && it !in names }
 
@@ -413,8 +478,8 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         // the face gives the head's absolute direction; without it the head follows the body
         headAngle += shortest((if (faceSeen) yaw else bodyYaw) - headAngle) * k
         joints["Neck"]?.let { turn(it, rotation(bodyYaw + shortest(headAngle - bodyYaw) * .35f, pitch * .35f, roll * .35f), headRest("Neck")) }
-        joints["Head"]?.let { turn(it, rotation(headAngle, pitch - .6f * lie, roll), headRest("Head")) }
-        settle()
+        joints["Head"]?.let { turn(it, rotation(headAngle, pitch - (if (lieSide > 0f) .6f * tip else 0f), roll), headRest("Head")) }
+        settle(k)
         asset.instance.animator.updateBoneMatrices()
     }
 }

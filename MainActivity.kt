@@ -56,6 +56,12 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     private var zeroDepth = 0f
     private var walkX = 0f
     private var walkZ = 0f
+    private val director = Director()
+    private lateinit var skeleton: SkeletonView
+    private var lastSkeleton = 0L
+    private val eye = DoubleArray(3)
+    private val look = DoubleArray(3)
+    private var placed = false
     private var camYaw = 0f
     private var camPitch = 0f
     private val avatarZ get() = if (fullBody) .2f else -2.3f
@@ -145,7 +151,24 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
                 text = if (fullBody) "العرض: كامل" else "العرض: الطاولة"
             }
         })
+        bar.addView(Button(this).apply {
+            text = "تبديل الكاميرا"
+            setOnClickListener {
+                director.shot = Shot.values()[(director.shot.ordinal + 1) % Shot.values().size]
+                message("الكاميرا: ${director.shot.title}")
+            }
+        })
         root.addView(android.widget.HorizontalScrollView(this).apply { addView(bar) }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+        skeleton = SkeletonView(this)
+        val size = (200 * resources.displayMetrics.density).toInt()
+        root.addView(skeleton, FrameLayout.LayoutParams(size, size, Gravity.BOTTOM or Gravity.END))
+        bar.addView(Button(this).apply {
+            text = "الهيكل"
+            setOnClickListener {
+                skeleton.visibility = if (skeleton.visibility == android.view.View.VISIBLE)
+                    android.view.View.GONE else android.view.View.VISIBLE
+            }
+        })
         setContentView(root)
 
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startTracking()
@@ -269,11 +292,43 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         camPitch = settle(camPitch, headPitch)
         val cy = if (headCamera) yaw - camYaw * .8f else yaw
         val cp = if (headCamera) pitch + camPitch * .5f else pitch
-        val ty = if (fullBody) 1.0 else 1.5
-        camera.lookAt(
-            (sin(cy) * cos(cp) * dist).toDouble(), ty + sin(cp) * dist,
-            avatarZ.toDouble() + cos(cy) * cos(cp) * dist,
-            0.0, ty, avatarZ.toDouble(), 0.0, 1.0, 0.0)
+        val now = SystemClock.uptimeMillis()
+        if (now - lastSkeleton > 80) {
+            lastSkeleton = now
+            skeleton.show(tracker?.frame, tracker?.marks?.takeIf { now - it.time < 500 })
+        }
+        director.update(tracker?.pose?.takeIf { SystemClock.uptimeMillis() - it.time < 500 },
+            SystemClock.uptimeMillis())?.let { message(it) }
+
+        // where the chosen virtual camera wants to be
+        val head = avatar?.headPosition() ?: floatArrayOf(0f, 1.6f, avatarZ)
+        var tx = 0.0
+        var ty = if (fullBody) 1.0 else 1.5
+        var tz = avatarZ.toDouble()
+        var around = cy
+        var up = cp
+        var far = dist
+        when (director.shot) {
+            Shot.MAIN -> {}
+            Shot.CLOSE -> {
+                tx = head[0].toDouble(); ty = head[1] - .05; tz = head[2].toDouble()
+                far = 1.2f; up = cp - pitch
+            }
+            Shot.SIDE -> {
+                tx = head[0].toDouble(); tz = head[2].toDouble()
+                around = cy + 1.1f; far = 3.6f
+            }
+        }
+        val goal = doubleArrayOf(tx + sin(around) * cos(up) * far, ty + sin(up) * far, tz + cos(around) * cos(up) * far)
+        val target = doubleArrayOf(tx, ty, tz)
+        // glide between cameras instead of jumping
+        val glide = if (placed) .12 else 1.0
+        placed = true
+        for (n in 0..2) {
+            eye[n] += (goal[n] - eye[n]) * glide
+            look[n] += (target[n] - look[n]) * glide
+        }
+        camera.lookAt(eye[0], eye[1], eye[2], look[0], look[1], look[2], 0.0, 1.0, 0.0)
         val s = screen ?: return
         if (!ui.isReadyToRender) return
         draw(s, width, height, time)
