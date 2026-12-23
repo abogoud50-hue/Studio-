@@ -237,4 +237,68 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         if (!ui.isReadyToRender) return
         draw(s, width, height, time)
         recordChain?.let {
-            if (time - lastRecorded
+            if (time - lastRecorded >= 32_000_000L) { lastRecorded = time; draw(it, 1280, 720, time) }
+        }
+    }
+
+    private fun start() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            return
+        }
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, "studio_${System.currentTimeMillis()}.mp4")
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/VirtualStudio")
+            }
+            uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            file = contentResolver.openFileDescriptor(uri!!, "rw")
+            @Suppress("DEPRECATION")
+            val r = MediaRecorder()
+            recorder = r
+            r.setAudioSource(MediaRecorder.AudioSource.MIC)
+            r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            r.setVideoSize(1280, 720)
+            r.setVideoFrameRate(30)
+            r.setVideoEncodingBitRate(8_000_000)
+            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            r.setAudioSamplingRate(48000)
+            r.setAudioEncodingBitRate(192_000)
+            r.setOutputFile(file!!.fileDescriptor)
+            r.prepare()
+            recordChain = engine.createSwapChain(r.surface)
+            r.start()
+            button.text = "■ إيقاف"
+        } catch (e: Exception) {
+            Toast.makeText(this, "تعذر التسجيل: ${e.message}", Toast.LENGTH_LONG).show()
+            stop()
+        }
+    }
+
+    private fun stop() {
+        val r = recorder ?: return
+        recordChain?.let { engine.destroySwapChain(it); engine.flushAndWait() }
+        recordChain = null
+        val saved = runCatching { r.stop() }.isSuccess
+        r.release()
+        recorder = null
+        file?.close()
+        if (!saved) uri?.let { contentResolver.delete(it, null, null) }
+        else Toast.makeText(this, "حُفظ في المعرض", Toast.LENGTH_SHORT).show()
+        button.text = "● تسجيل"
+    }
+
+    override fun onResume() {
+        super.onResume()
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        Choreographer.getInstance().removeFrameCallback(this)
+        stop()
+    }
+}
