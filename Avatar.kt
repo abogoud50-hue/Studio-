@@ -55,6 +55,12 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
     private var doubt = 0f // how long the camera has claimed an impossible turn
     private var crossed = false
     private val restWorld = HashMap<Int, FloatArray>()
+    private var velX = 0f // walking velocity: a body can't start or stop instantly
+    private var velZ = 0f
+    private var dip = 0f // pelvis spring: the knees absorb a landing
+    private var dipSpeed = 0f
+    private var stride = .7f // metres per step, measured from the rig's legs
+    private val locks = HashMap<String, FloatArray>() // x, z, strength of each planted foot
 
     init {
         val bytes = context.assets.open("avatar.glb").use { it.readBytes() }
@@ -92,6 +98,9 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         }
         restLocal.keys.forEach { restWorld[it] = world(it) }
         floor = footHeight()
+        position("LeftUpLeg")?.let { hip -> position("LeftFoot")?.let { foot ->
+            stride = 2f * length(minus(hip, foot)) * sin(.45f) // matches the leg swing, so feet don't skate
+        } }
         asset.instance.animator.updateBoneMatrices()
     }
 
@@ -102,6 +111,7 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
 
     private fun minus(a: FloatArray, b: FloatArray) = FloatArray(3) { a[it] - b[it] }
     private fun mid(a: FloatArray, b: FloatArray) = FloatArray(3) { (a[it] + b[it]) / 2 }
+    private fun length(a: FloatArray) = sqrt(dot(a, a))
     private fun dot(a: FloatArray, b: FloatArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     private fun cross(a: FloatArray, b: FloatArray) = floatArrayOf(
         a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
@@ -176,13 +186,20 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         if (posture != 0 || sit > .05f || lie > .05f) walking = false
         else if (distance > .22f) walking = true else if (distance < .05f) walking = false
         var move = floatArrayOf(0f, 0f, 0f)
-        if (walking && distance > 0f) {
-            val step = min(distance, min(.9f, .3f + distance) * dt)
-            move = floatArrayOf(dx / distance, 0f, dz / distance)
-            side += move[0] * step; depth += move[2] * step
-            phase += step / .35f * PI.toFloat()
+        val goal = if (walking && distance > 0f) min(.9f, distance * 1.8f) else 0f
+        var ax = (if (distance > 1e-4f) dx / distance * goal else 0f) - velX
+        var az = (if (distance > 1e-4f) dz / distance * goal else 0f) - velZ
+        val change = sqrt(ax * ax + az * az)
+        val most = 1.8f * dt // acceleration limit, m/s²
+        if (change > most) { ax *= most / change; az *= most / change }
+        velX += ax; velZ += az
+        val speed = sqrt(velX * velX + velZ * velZ)
+        if (speed > .02f) {
+            move = floatArrayOf(velX / speed, 0f, velZ / speed)
+            side += velX * dt; depth += velZ * dt
+            phase += speed * dt / stride * PI.toFloat()
         }
-        walk += ((if (walking) 1f else 0f) - walk) * k * .6f
+        walk += (min(1f, speed / .35f) - walk) * k * .6f
         place(side, 0f, depth)
         fun seen(vararg i: Int) = pose != null && i.all { pose.visible[it] }
         // A posture must be held half a second, then a fixed-length animation plays. No half-collapsed blends.
@@ -390,9 +407,15 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
             tm.setTransform(tm.getInstance(asset.root), m)
         }
         set(side, 0f, depth)
-        val thickness = mapOf("LeftFoot" to floor, "RightFoot" to floor, "LeftLeg" to .07f, "RightLeg" to .07f,
-            "Hips" to .12f, "Spine2" to .13f, "Head" to .11f, "LeftHand" to .04f, "RightHand" to .04f)
-        val rest = -(thickness.mapNotNull { (name, t) -> position(name)?.let { it[1] - t } }.minOrNull() ?: 0f)
+        // Hands never carry the body (one low hand used to hold the whole character in the air).
+        // Standing rests on the feet, sitting on the pelvis, lying on the trunk; blended smoothly.
+        fun height(vararg parts: Pair<String, Float>) =
+            -(parts.mapNotNull { (name, t) -> position(name)?.let { it[1] - t } }.minOrNull() ?: 0f)
+        val standing = height("LeftFoot" to floor, "RightFoot" to floor, "LeftLeg" to .07f, "RightLeg" to .07f)
+        val seated = height("Hips" to .12f)
+        val lying = height("Hips" to .12f, "Spine2" to .13f, "Head" to .11f)
+        var rest = standing + (seated - standing) * sit
+        rest += (lying - rest) * tip
 
         // weight: the body balances over whichever feet are on the floor
         val feet = listOfNotNull(position("LeftFoot"), position("RightFoot"))
@@ -409,8 +432,68 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         if (takeoff > 0f && rootY <= rest + .02f && fall <= 0f && sit < .3f && lie < .3f) fall = takeoff
         fall -= 9.8f * dt
         rootY += fall * dt
-        if (rootY <= rest) { rootY = rest; fall = 0f }
-        set(side + shiftX, rootY, depth + shiftZ)
+        if (rootY <= rest) {
+            if (fall < -.5f) dipSpeed += fall * .45f // landing impact
+            rootY = rest; fall = 0f
+        }
+        val step = min(dt, .033f)
+        dipSpeed += (-110f * dip - 15f * dipSpeed) * step
+        dip = (dip + dipSpeed * step).coerceIn(-.2f, .04f)
+        val onFeet = (1f - sit) * (1f - lie)
+        set(side + shiftX, rootY + dip * onFeet, depth + shiftZ)
+        plantFeet(dt, rootY > rest + .02f)
+    }
+
+    // A foot on the floor stays where it landed; the knee and hip bend to make up the difference.
+    private fun plantFeet(dt: Float, airborne: Boolean) {
+        for ((s, beat) in listOf("Right" to phase, "Left" to phase + PI.toFloat())) {
+            val foot = joints["${s}Foot"] ?: continue
+            val at = position("${s}Foot") ?: continue
+            val swinging = walk > .15f && cos(beat) > 0f
+            val grounded = !airborne && !swinging && lie < .3f && sit < .3f && at[1] < floor + .07f - min(dip, 0f)
+            val lock = locks.getOrPut(s) { floatArrayOf(at[0], at[2], 0f) }
+            if (lock[2] <= 0f) { lock[0] = at[0]; lock[1] = at[2] }
+            lock[2] = if (grounded) min(1f, lock[2] + dt / .08f) else max(0f, lock[2] - dt / .12f)
+            // never drag a foot more than 20 cm behind the pose
+            val ox = lock[0] - at[0]; val oz = lock[1] - at[2]
+            val off = sqrt(ox * ox + oz * oz)
+            if (off > .2f) { lock[0] = at[0] + ox * .2f / off; lock[1] = at[2] + oz * .2f / off }
+            val target = floatArrayOf(at[0] + (lock[0] - at[0]) * lock[2],
+                if (lie < .3f) max(at[1], floor) else at[1],
+                at[2] + (lock[1] - at[2]) * lock[2])
+            if (length(minus(target, at)) < .002f) continue
+            val flat = world(foot)
+            reach(s, target)
+            val same = FloatArray(16); Matrix.setIdentityM(same, 0)
+            turn(foot, same, flat) // keep the sole's direction
+        }
+    }
+
+    // Two-bone inverse kinematics for one leg.
+    private fun reach(s: String, target: FloatArray) {
+        val upper = joints["${s}UpLeg"] ?: return
+        val lower = joints["${s}Leg"] ?: return
+        val hip = position("${s}UpLeg") ?: return
+        val knee = position("${s}Leg") ?: return
+        val foot = position("${s}Foot") ?: return
+        val a = length(minus(knee, hip)); val b = length(minus(foot, knee))
+        if (a < .05f || b < .05f) return
+        fun inner(c: Float) = acos(((a * a + b * b - c * c) / (2f * a * b)).coerceIn(-1f, 1f))
+        val wantedLength = length(minus(target, hip)).coerceIn(abs(a - b) + .01f, a + b - .002f)
+        var axis = cross(unit(minus(knee, hip)), unit(minus(foot, knee)))
+        if (length(axis) < .05f) axis = floatArrayOf(cos(bodyYaw), 0f, -sin(bodyYaw))
+        rotate(lower, axis, inner(length(minus(foot, hip))) - inner(wantedLength))
+        val from = unit(minus(position("${s}Foot") ?: return, hip))
+        val to = unit(minus(target, hip))
+        val swing = cross(from, to)
+        if (length(swing) > 1e-4f) rotate(upper, swing, atan2(length(swing), dot(from, to)))
+    }
+
+    private fun rotate(entity: Int, axis: FloatArray, radians: Float) {
+        val u = unit(axis)
+        val r = FloatArray(16)
+        Matrix.setRotateM(r, 0, Math.toDegrees(radians.toDouble()).toFloat(), u[0], u[1], u[2])
+        turn(entity, r)
     }
 
     // Nothing passes through anything: hands against torso, head and each other, and leg against leg.

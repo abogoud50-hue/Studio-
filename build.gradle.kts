@@ -3,6 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.0.21"
 }
 file("room.json").copyTo(file("src/main/resources/room.json"), overwrite = true)
+file("room.glb").copyTo(file("src/main/assets/room.glb"), overwrite = true)
 
 android {
     namespace = "com.studio.virtual"

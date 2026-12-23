@@ -148,7 +148,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
             setOnClickListener {
                 fullBody = !fullBody
                 dist = if (fullBody) 4.3f else 2.6f
-                text = if (fullBody) "العرض: كامل" else "العرض: الطاولة"
+                text = if (fullBody) "العرض: كامل" else "العرض: قريب"
             }
         })
         bar.addView(Button(this).apply {
@@ -242,7 +242,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
             if (zeroDepth == 0f) { zeroX = body.x; zeroDepth = body.depth }
             // stepping toward the phone brings the character toward the viewer
             walkX = (body.x - zeroX).coerceIn(if (width < height) -.7f else -2f, if (width < height) .7f else 2f)
-            walkZ = (zeroDepth - body.depth).coerceIn(-1.2f, .7f)
+            walkZ = (zeroDepth - body.depth).coerceIn(-.5f, .7f)
         }
         val x = if (fullBody) walkX else 0f
         val z = avatarZ + if (fullBody) walkZ else 0f
@@ -255,6 +255,20 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         ResourceLoader(engine).loadResources(asset)
         asset.releaseSourceData()
         scene.addEntities(asset.entities)
+
+        // furniture: the model is in its own units, so scale it to meters and push it behind the character
+        runCatching {
+            val bytes = assets.open("room.glb").use { it.readBytes() }
+            val buffer = java.nio.ByteBuffer.allocateDirect(bytes.size).put(bytes)
+            buffer.flip()
+            val furniture = loader.createAsset(buffer)!!
+            ResourceLoader(engine).loadResources(furniture)
+            furniture.releaseSourceData()
+            val tm = engine.transformManager
+            tm.setTransform(tm.getInstance(furniture.root), floatArrayOf(
+                .27f, 0f, 0f, 0f, 0f, .27f, 0f, 0f, 0f, 0f, .27f, 0f, 0f, 0f, -2f, 1f))
+            scene.addEntities(furniture.entities)
+        }.onFailure { message("تعذر تحميل الغرفة: ${it.message}") }
 
         runCatching { avatar = Avatar(this, engine, scene, loader) }
             .onFailure { message("تعذر تحميل الشخصية: ${it.message}") }

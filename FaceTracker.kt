@@ -42,6 +42,8 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
     private var lastHips = 0f
     private var lastScale = 0f
     private var lastFeet = 0L
+    private var lastHeight = 1f
+    private var lastReach = 0f
     @Volatile var frame: Bitmap? = null
         private set
     @Volatile var marks: Marks? = null
@@ -184,6 +186,11 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
                 if (rise > .7f) jump = min(rise * 1.3f, 2.4f)
             }
             lastAnkles = ankles; lastHips = hips; lastScale = scale; lastFeet = now
+            lastHeight = height; lastReach = reach
+        } else {
+            // hidden ankles don't mean "standing": keep the last posture and relax it slowly
+            lastHeight += (1f - lastHeight) * min(1f, dt * .25f)
+            height = lastHeight; reach = lastReach
         }
         pose = Pose(
             Array(33) { floatArrayOf(points[it * 3].filter(-world[it].x(), dt), points[it * 3 + 1].filter(-world[it].y(), dt),
