@@ -1,16 +1,28 @@
 name: Build APK
 on: workflow_dispatch
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: |
+          zip=$(ls -t *.zip 2>/dev/null | head -n 1)
+          if [ -n "$zip" ]; then
+            unzip -o -j "$zip"
+            rm -f ./*.zip build.yml
+            git config user.name github-actions
+            git config user.email github-actions@github.com
+            git add -A
+            git commit -m "unzip"
+            git push
+          fi
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
       - run: |
-          unzip -o -j "$(ls -t *.zip | head -n 1)"
           mkdir -p src/main/java
           cp *.kt src/main/java/
           cp AndroidManifest.xml src/main/
