@@ -74,7 +74,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     private var defaultFloor: FilamentAsset? = null
     private var defaultWalls: FilamentAsset? = null
     private var furniture: FilamentAsset? = null
-    private var decorated = true
+    private lateinit var backdrops: Backdrops
     private var checked = false
     private var lastFrame = 0L
     private var lastRecorded = 0L
@@ -177,7 +177,8 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
             HandMenu.Item({ if (cameras.held) "ارمِ الكاميرا" else "امسك الكاميرا" }) { useFree(); menu.toggle(false) },
             HandMenu.Item({ "معايرة" }) { calibrate(); menu.toggle(false) })
         // the studio screen: the five cameras and recording; it stays on while switching cameras
-        menu.screenItems = Shot.values().map { s -> HandMenu.Item({ s.title }) { director.shot = s } } + recordItem()
+        menu.screenItems = Shot.values().map { s -> HandMenu.Item({ s.title }) { director.shot = s } } + recordItem() +
+            HandMenu.Item({ "خلفية: ${backdrops.title}" }) { backdrops.next(); applyDecor() }
         menu.silent = { recorder != null }
         root.addView(menu)
         bar.addView(Button(this).apply {
@@ -230,12 +231,16 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         val cd = if (ready) area.centerDepth else 0f
         walls.build(corners, cx, cd, .2f)
         cameras.setRoom(corners.map { floatArrayOf(it[0] - cx, .2f + cd - it[1]) })
-        if (ready == decorated) {
-            decorated = !ready
-            listOfNotNull(defaultFloor, defaultWalls, furniture).forEach {
-                if (decorated) scene.addEntities(it.entities) else scene.removeEntities(it.entities)
-            }
+        applyDecor()
+    }
+
+    // the decorative room shows only when no room is measured and no other set is chosen
+    private fun applyDecor() {
+        val original = !area.ready && !backdrops.custom
+        listOfNotNull(defaultFloor, defaultWalls, furniture).forEach {
+            if (original) scene.addEntities(it.entities) else scene.removeEntities(it.entities)
         }
+        walls.hidden = backdrops.custom
     }
 
     private fun chooseArea() {
@@ -379,6 +384,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         defaultWalls = load(Room.defaultWalls)
         walls = Walls(engine, scene, loader)
         cameras = Cameras(engine, scene, loader)
+        backdrops = Backdrops(engine, scene, loader)
 
         // furniture: the model is in its own units, so scale it to meters and push it behind the character
         runCatching {
@@ -492,6 +498,17 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         }
         val pose = tracker?.pose?.takeIf { now - it.time < 500 }
         if (director.menuGesture(pose, now)) menu.toggle()
+        val hold = director.stopGesture(pose, now)
+        if (hold > 0f && (recorder != null || recordAt > 0L)) {
+            // shown over the phone picture only, not in the video
+            menu.note = "استمر للإيقاف %d%%".format((hold * 100).toInt())
+            noteUntil = now + 500
+            if (hold >= 1f) {
+                recordAt = 0L
+                menu.countdown = 0
+                if (recorder != null) stop()
+            }
+        }
         // a few seconds to get into place before the recording starts
         if (recordAt > 0L) {
             val left = ((recordAt - now + 999) / 1000).toInt()

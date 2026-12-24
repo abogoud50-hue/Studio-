@@ -16,6 +16,13 @@ class Walls(private val engine: Engine, private val scene: Scene, private val lo
     private var ground: FilamentAsset? = null
     private val height = 2.7f
 
+    // another studio set covers the measured walls
+    var hidden = false
+        set(value) {
+            field = value
+            ground?.let { if (value) scene.removeEntities(it.entities) else scene.addEntities(it.entities) }
+        }
+
     // corners are (x, distance from the phone), in the order Area.walls() gives them
     fun build(corners: List<FloatArray>, centerX: Float, centerDepth: Float, centerZ: Float) {
         walls.forEach { scene.removeEntities(it.asset.entities); loader.destroyAsset(it.asset) }
@@ -26,7 +33,7 @@ class Walls(private val engine: Engine, private val scene: Scene, private val lo
         if (floor.size >= 3) ground = loader.createAsset(Room.floorGlb(floor))!!.also {
             ResourceLoader(engine).loadResources(it)
             it.releaseSourceData()
-            scene.addEntities(it.entities)
+            if (!hidden) scene.addEntities(it.entities)
         }
         floor.indices.forEach { i ->
             val a = floor[i]
@@ -55,7 +62,7 @@ class Walls(private val engine: Engine, private val scene: Scene, private val lo
     // a wall between the camera and the room is hidden, like a doll's house
     fun cull(cameraX: Float, cameraZ: Float) {
         walls.forEach {
-            val show = (cameraX - it.x) * it.inX + (cameraZ - it.z) * it.inZ > 0f
+            val show = !hidden && (cameraX - it.x) * it.inX + (cameraZ - it.z) * it.inZ > 0f
             if (show != it.shown) {
                 it.shown = show
                 if (show) scene.addEntities(it.asset.entities) else scene.removeEntities(it.asset.entities)

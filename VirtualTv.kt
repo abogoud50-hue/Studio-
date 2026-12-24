@@ -80,7 +80,7 @@ class VirtualTv(private val engine: Engine, private val scene: Scene, private va
         }
         // uploading a picture is costly: only when something on it changed
         val state = listOf(on, recording, menu.countdown) + if (on) listOf(
-            menu.status, live, menu.hover, menu.progress, menu.hand, menu.cursorX, menu.cursorY) else emptyList()
+            menu.status, live, menu.hover, menu.progress, menu.hand, menu.cursorX, menu.cursorY) + menu.screenItems.map { it.title() } else emptyList()
         if (state == drawn) return
         drawn = state
         draw(menu, on, live, recording)
