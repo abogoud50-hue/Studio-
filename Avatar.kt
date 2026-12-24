@@ -177,8 +177,20 @@ class Avatar(context: Context, private val engine: Engine, scene: Scene, loader:
         val tm = engine.transformManager
         return tm.getWorldTransform(tm.getInstance(entity), FloatArray(16))
     }
-    private fun position(name: String) = joints[name]?.let { world(it).copyOfRange(12, 15) }
+    fun position(name: String) = joints[name]?.let { world(it).copyOfRange(12, 15) }
     fun headPosition() = position("Head")
+    val facing get() = bodyYaw
+    val gaze get() = headAngle
+
+    // first person: the camera sits where the head is, so the head is not drawn (apply() restores it)
+    fun scaleHead(size: Float) {
+        val tm = engine.transformManager
+        val i = tm.getInstance(joints["Head"] ?: return)
+        val m = tm.getTransform(i, FloatArray(16))
+        Matrix.scaleM(m, 0, size, size, size)
+        tm.setTransform(i, m)
+        asset.instance.animator.updateBoneMatrices()
+    }
     fun missing(wanted: Collection<String>) = wanted.filter { it != "_neutral" && it !in names }
 
     private fun place(x: Float, y: Float, z: Float) {

@@ -41,10 +41,18 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     private var file: ParcelFileDescriptor? = null
     private var uri: Uri? = null
 
-    private var yaw = 0f
-    private var pitch = .05f
-    private var dist = 4.3f
-
+    private var panYaw = 0f
+    private var panPitch = 0f
+    private var zoom = 1f
+    private var liveShot = Shot.FRONT
+    private lateinit var cameras: Cameras
+    private lateinit var tv: VirtualTv
+    private var noteUntil = 0L
+    private var recordStart = 0L
+    private var lastShotFrame = 0L
+    private lateinit var menu: HandMenu
+    private var monitor = false
+    private var recordAt = 0L
     private var avatar: Avatar? = null
     private var tracker: FaceTracker? = null
     private val weights = HashMap<String, Float>()
@@ -53,8 +61,6 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     private var headRoll = 0f
     private var neutral: Face? = null       // head zero
     private var baseline = emptyMap<String, Float>()
-    private var headCamera = false
-    private var fullBody = true
     private var zeroX = 0f
     private var zeroDepth = 0f
     private var walkX = 0f
@@ -63,12 +69,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     private lateinit var skeleton: SkeletonView
     private lateinit var area: Area
     private var lastSkeleton = 0L
-    private val eye = DoubleArray(3)
-    private val look = DoubleArray(3)
-    private var placed = false
-    private var camYaw = 0f
-    private var camPitch = 0f
-    private val avatarZ get() = if (fullBody || area.ready) .2f else -2.3f
+    private val avatarZ = .2f
     private lateinit var walls: Walls
     private var defaultFloor: FilamentAsset? = null
     private var defaultWalls: FilamentAsset? = null
@@ -77,6 +78,8 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     private var checked = false
     private var lastFrame = 0L
     private var lastRecorded = 0L
+    private var lastPreview = 0L
+    private var videoFrames = 0
     private var recordWidth = 1280
     private var recordHeight = 720
     private var voice = 0f
@@ -113,15 +116,15 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
 
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
-                dist = (dist / d.scaleFactor).coerceIn(.8f, 6f)
+                zoom = (zoom * d.scaleFactor).coerceIn(.7f, 3f)
                 return true
             }
         })
         surface.setOnTouchListener { _, e ->
             pinch.onTouchEvent(e)
             if (e.pointerCount == 1 && e.actionMasked == MotionEvent.ACTION_MOVE && !pinch.isInProgress) {
-                yaw = (yaw - (e.x - lastX) * .004f).coerceIn(-.6f, .6f)
-                pitch = (pitch + (e.y - lastY) * .003f).coerceIn(.02f, .8f)
+                panYaw = (panYaw + (e.x - lastX) * .003f).coerceIn(-1f, 1f)
+                panPitch = (panPitch - (e.y - lastY) * .003f).coerceIn(-.8f, .8f)
             }
             val i = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP && e.actionIndex == 0) 1 else 0
             lastX = e.getX(i); lastY = e.getY(i)
@@ -138,33 +141,22 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         bar.addView(Button(this).apply {
             text = "معايرة"
             setOnClickListener {
-                message("قف في مكانك، المعايرة بعد 3 ثوان")
-                postDelayed({
-                    tracker?.latest?.let { neutral = it; this@MainActivity.baseline = it.scores }
-                    tracker?.pose?.takeIf { it.walking }?.let { zeroX = it.x; zeroDepth = it.depth }
-                }, 3000)
+                calibrate()
             }
         })
         bar.addView(Button(this).apply {
-            text = "كاميرا الرأس: لا"
+            text = "الكاميرات"
             setOnClickListener {
-                headCamera = !headCamera
-                text = if (headCamera) "كاميرا الرأس: نعم" else "كاميرا الرأس: لا"
+                AlertDialog.Builder(this@MainActivity).setTitle("الكاميرا المباشرة")
+                    .setItems(Shot.values().map { it.title }.toTypedArray()) { _, i -> director.shot = Shot.values()[i] }
+                    .show()
             }
         })
         bar.addView(Button(this).apply {
-            text = "العرض: كامل"
+            text = "امسك الكاميرا"
             setOnClickListener {
-                fullBody = !fullBody
-                dist = if (fullBody) 4.3f else 2.6f
-                text = if (fullBody) "العرض: كامل" else "العرض: قريب"
-            }
-        })
-        bar.addView(Button(this).apply {
-            text = "تبديل الكاميرا"
-            setOnClickListener {
-                director.shot = Shot.values()[(director.shot.ordinal + 1) % Shot.values().size]
-                message("الكاميرا: ${director.shot.title}")
+                useFree()
+                text = if (cameras.held) "ارمِ الكاميرا" else "امسك الكاميرا"
             }
         })
         root.addView(android.widget.HorizontalScrollView(this).apply { addView(bar) }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
@@ -178,6 +170,20 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
                     android.view.View.GONE else android.view.View.VISIBLE
             }
         })
+        menu = HandMenu(this)
+        menu.items = Shot.values().map { s -> HandMenu.Item({ s.title }) { director.shot = s; menu.toggle(false) } } + listOf(
+            HandMenu.Item({ if (monitor) "كاميرا واحدة" else "شاشة المخرج" }) { monitor = !monitor; menu.toggle(false) },
+            recordItem(),
+            HandMenu.Item({ if (cameras.held) "ارمِ الكاميرا" else "امسك الكاميرا" }) { useFree(); menu.toggle(false) },
+            HandMenu.Item({ "معايرة" }) { calibrate(); menu.toggle(false) })
+        // the studio screen: the five cameras and recording; it stays on while switching cameras
+        menu.screenItems = Shot.values().map { s -> HandMenu.Item({ s.title }) { director.shot = s } } + recordItem()
+        menu.silent = { recorder != null }
+        root.addView(menu)
+        bar.addView(Button(this).apply {
+            text = "قائمة اليد"
+            setOnClickListener { menu.toggle() }
+        })
         area = Area(this)
         area.onChange = { showRoom() }
         showRoom()
@@ -188,14 +194,42 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         }, 1)
         setContentView(root)
 
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startTracking()
-        else requestPermissions(arrayOf(Manifest.permission.CAMERA), 2)
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startTracking()
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+        }
+        // ask for the microphone now too: nobody can answer a dialog from across the room
+        else requestPermissions(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO), 2)
+    }
+
+    // starts after 5 seconds, stops at once
+    private fun recordItem() = HandMenu.Item({ if (recorder == null) "● تسجيل" else "■ إيقاف" }) {
+        if (recorder == null) recordAt = SystemClock.uptimeMillis() + 5000 else stop()
+        menu.toggle(false)
+    }
+
+    private fun calibrate() {
+        message("قف في مكانك، المعايرة بعد 3 ثوان")
+        button.postDelayed({
+            tracker?.latest?.let { neutral = it; baseline = it.scores }
+            tracker?.pose?.takeIf { it.walking }?.let { zeroX = it.x; zeroDepth = it.depth }
+        }, 3000)
+    }
+
+    private fun useFree() {
+        if (cameras.held) cameras.throwIt(avatar?.facing ?: 0f) else cameras.grab()
+        director.shot = Shot.FREE
     }
 
     // the measured room replaces the decorative one
     private fun showRoom() {
         val ready = area.ready
-        walls.build(area.walls(), if (ready) area.centerX else 0f, if (ready) area.centerDepth else 0f, .2f)
+        val corners = area.walls()
+        val cx = if (ready) area.centerX else 0f
+        val cd = if (ready) area.centerDepth else 0f
+        walls.build(corners, cx, cd, .2f)
+        cameras.setRoom(corners.map { floatArrayOf(it[0] - cx, .2f + cd - it[1]) })
         if (ready == decorated) {
             decorated = !ready
             listOfNotNull(defaultFloor, defaultWalls, furniture).forEach {
@@ -250,7 +284,11 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     @Suppress("DEPRECATION")
     private fun displayRotation() = windowManager.defaultDisplay.rotation
 
-    private fun message(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+    // shown on the phone, and on the TV for someone standing across the room
+    private fun message(text: String) {
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+        if (::menu.isInitialized) { menu.note = text; noteUntil = SystemClock.uptimeMillis() + 4000 }
+    }
 
     private fun startTracking() {
         tracker = FaceTracker(this, displayRotation()) { message("خطأ التتبع: $it") }
@@ -325,9 +363,8 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
             walkZ = (zeroDepth - body.depth).coerceIn(-.5f, .7f)
         }
         // in a measured room the character keeps its real place in every view
-        val moves = fullBody || area.ready
-        val x = if (moves) walkX else 0f
-        val z = avatarZ + if (moves) walkZ else 0f
+        val x = walkX
+        val z = avatarZ + walkZ
         a.apply(shown, headYaw, headPitch, headRoll, body, x, z, 1f - exp(-dt * 14f), face != null)
     }
 
@@ -341,6 +378,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         defaultFloor = load(Room.floor)
         defaultWalls = load(Room.defaultWalls)
         walls = Walls(engine, scene, loader)
+        cameras = Cameras(engine, scene, loader)
 
         // furniture: the model is in its own units, so scale it to meters and push it behind the character
         runCatching {
@@ -360,6 +398,9 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         runCatching { avatar = Avatar(this, engine, scene, loader) }
             .onFailure { message("تعذر تحميل الشخصية: ${it.message}") }
 
+        runCatching { tv = VirtualTv(engine, scene, loader) }
+            .onFailure { message("تعذر بناء الشاشة: ${it.message}") }
+
         val sun = EntityManager.get().create()
         LightManager.Builder(LightManager.Type.SUN)
             .color(1f, .95f, .88f).intensity(80000f)
@@ -371,77 +412,128 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         scene.skybox = Skybox.Builder().color(.01f, .012f, .02f, 1f).build(engine)
     }
 
-    private fun draw(chain: SwapChain, w: Int, h: Int, time: Long) {
-        view.viewport = Viewport(0, 0, w, h)
-        camera.setProjection(45.0, w.toDouble() / h, .1, 100.0, Camera.Fov.VERTICAL)
-        if (renderer.beginFrame(chain, time)) {
-            renderer.render(view)
-            renderer.setPresentationTime(time)
-            renderer.endFrame()
+    // points the lens of one camera into one rectangle of the surface and draws it
+    private fun render(which: Shot, left: Int, bottom: Int, w: Int, h: Int) {
+        val shot = cameras.view(which)
+        val live = which == liveShot
+        // first person shows the real left and right, not the mirror image of the other cameras
+        val first = which == Shot.HEAD
+        if (first) avatar?.scaleHead(.001f)
+        view.viewport = Viewport(left, bottom, w, h)
+        val near = .05
+        val far = 100.0
+        val f = 1.0 / tan(Math.toRadians((shot.fov / if (live) zoom else 1f).coerceIn(20f, 110f).toDouble()) / 2)
+        val m = DoubleArray(16)
+        m[0] = f * h / w * if (first) -1 else 1
+        m[5] = f
+        m[10] = (far + near) / (near - far)
+        m[11] = -1.0
+        m[14] = 2 * far * near / (near - far)
+        camera.setCustomProjection(m, near, far)
+        view.setFrontFaceWindingInverted(first)
+
+        // drag turns the live camera on its mount
+        val e = shot.eye
+        val dx = shot.look[0] - e[0]
+        val dy = shot.look[1] - e[1]
+        val dz = shot.look[2] - e[2]
+        val overhead = which == Shot.CEILING
+        val around = atan2(dx, dz) + if (live) panYaw else 0f
+        val up = atan2(dy, hypot(dx, dz)) + if (live) panPitch else 0f
+        val tx = if (overhead) shot.look[0] else e[0] + sin(around) * cos(up)
+        val ty = if (overhead) shot.look[1] else e[1] + sin(up)
+        val tz = if (overhead) shot.look[2] else e[2] + cos(around) * cos(up)
+        walls.cull(e[0], e[2])
+        camera.lookAt(e[0].toDouble(), e[1].toDouble(), e[2].toDouble(), tx.toDouble(), ty.toDouble(), tz.toDouble(),
+            shot.up[0].toDouble(), shot.up[1].toDouble(), shot.up[2].toDouble())
+        renderer.render(view)
+        if (first) avatar?.scaleHead(1000f)
+    }
+
+    // the director's monitor: every camera plus the live picture
+    private fun cells(wide: Boolean): List<Pair<Shot, android.graphics.RectF>> {
+        if (!monitor) return emptyList()
+        val columns = if (wide) 3 else 2
+        val w = 1f / columns
+        val h = 1f / (6 / columns)
+        return (Shot.values().toList() + liveShot).mapIndexed { i, s ->
+            val left = (i % columns) * w
+            val top = (i / columns) * h
+            s to android.graphics.RectF(left, top, left + w, top + h)
         }
+    }
+
+    // force: a video frame is drawn even when Filament advises skipping it, otherwise the video stutters
+    private fun draw(chain: SwapChain, w: Int, h: Int, time: Long, tiles: List<Pair<Shot, android.graphics.RectF>>,
+                     force: Boolean = false) {
+        if (!renderer.beginFrame(chain, time) && !force) return
+        if (tiles.isEmpty()) render(liveShot, 0, 0, w, h)
+        else tiles.forEach { (s, r) ->
+            render(s, (r.left * w).toInt(), ((1f - r.bottom) * h).toInt(), (r.width() * w).toInt(), (r.height() * h).toInt())
+        }
+        renderer.setPresentationTime(time)
+        renderer.endFrame()
     }
 
     override fun doFrame(time: Long) {
         Choreographer.getInstance().postFrameCallback(this)
         animate(time)
-        // small tremors are ignored, larger turns are followed gently
-        fun settle(now: Float, goal: Float): Float {
-            val gap = goal - now
-            return if (abs(gap) < .04f) now else now + (gap - sign(gap) * .04f) * .05f
-        }
-        camYaw = settle(camYaw, headYaw)
-        camPitch = settle(camPitch, headPitch)
-        val cy = if (headCamera) yaw - camYaw * .8f else yaw
-        val cp = if (headCamera) pitch + camPitch * .5f else pitch
+        val dt = if (lastShotFrame == 0L) .016f else ((time - lastShotFrame) / 1e9f).coerceIn(0f, .05f)
+        lastShotFrame = time
         val now = SystemClock.uptimeMillis()
         if (now - lastSkeleton > 80) {
             lastSkeleton = now
             skeleton.rate = tracker?.rate ?: 0
             skeleton.show(tracker?.frame, tracker?.marks?.takeIf { now - it.time < 500 })
+            val seconds = (now - recordStart) / 1000
+            val rec = if (recorder != null) "● REC %02d:%02d  ".format(seconds / 60, seconds % 60) else ""
+            menu.status = rec + director.shot.title
+            if (now > noteUntil) menu.note = ""
         }
-        director.update(tracker?.pose?.takeIf { SystemClock.uptimeMillis() - it.time < 500 },
-            SystemClock.uptimeMillis())?.let { message(it) }
+        val pose = tracker?.pose?.takeIf { now - it.time < 500 }
+        if (director.menuGesture(pose, now)) menu.toggle()
+        // a few seconds to get into place before the recording starts
+        if (recordAt > 0L) {
+            val left = ((recordAt - now + 999) / 1000).toInt()
+            if (left != menu.countdown && left > 0) menu.beep(android.media.ToneGenerator.TONE_PROP_BEEP)
+            menu.countdown = left.coerceAtLeast(0)
+            if (now >= recordAt) { recordAt = 0L; if (recorder == null) start() }
+        }
+        if (::tv.isInitialized) {
+            val hands = listOfNotNull(avatar?.position("LeftHand"), avatar?.position("RightHand"))
+            if (pose != null && tv.pressed(hands, now)) {
+                // the sound comes before recording starts, so it is not in the video
+                menu.toggle(!(menu.open && menu.onScreen), screen = true)
+            }
+        }
+        menu.update(pose, now)
+        if (::tv.isInitialized) tv.update(menu, director.shot, recorder != null, now)
+        // a cut to another camera resets the operator's adjustments
+        if (director.shot != liveShot) { liveShot = director.shot; panYaw = 0f; panPitch = 0f; zoom = 1f }
 
-        // where the chosen virtual camera wants to be
-        val head = avatar?.headPosition() ?: floatArrayOf(0f, 1.6f, avatarZ)
-        var tx = 0.0
-        var ty = if (fullBody) 1.0 else 1.5
-        var tz = avatarZ.toDouble()
-        // with a measured space the character walks further, so the camera follows
-        if (area.ready) {
-            tx = walkX * .7
-            tz += walkZ * .5
+        val person = floatArrayOf(walkX, 0f, avatarZ + walkZ)
+        val head = avatar?.headPosition() ?: floatArrayOf(person[0], 1.6f, person[2])
+        val hand = avatar?.position("LeftHand") ?: floatArrayOf(person[0], 1f, person[2])
+        cameras.update(person, head, hand, avatar?.facing ?: 0f, avatar?.gaze ?: 0f, headPitch + .25f, dt)
+
+        val tiles = cells(width > height)
+        menu.tiles = tiles.mapIndexed { i, (s, r) ->
+            HandMenu.Tile(r, if (i == tiles.lastIndex) "مباشر: ${s.title}" else s.title, s == liveShot)
         }
-        var around = cy
-        var up = cp
-        var far = dist
-        when (director.shot) {
-            Shot.MAIN -> {}
-            Shot.CLOSE -> {
-                tx = head[0].toDouble(); ty = head[1] - .05; tz = head[2].toDouble()
-                far = 1.2f; up = cp - pitch
-            }
-            Shot.SIDE -> {
-                tx = head[0].toDouble(); tz = head[2].toDouble()
-                around = cy + 1.1f; far = 3.6f
-            }
-        }
-        val goal = doubleArrayOf(tx + sin(around) * cos(up) * far, ty + sin(up) * far, tz + cos(around) * cos(up) * far)
-        val target = doubleArrayOf(tx, ty, tz)
-        // glide between cameras instead of jumping
-        val glide = if (placed) .12 else 1.0
-        placed = true
-        for (n in 0..2) {
-            eye[n] += (goal[n] - eye[n]) * glide
-            look[n] += (target[n] - look[n]) * glide
-        }
-        walls.cull(eye[0].toFloat(), eye[2].toFloat())
-        camera.lookAt(eye[0], eye[1], eye[2], look[0], look[1], look[2], 0.0, 1.0, 0.0)
-        val s = screen ?: return
-        if (!ui.isReadyToRender) return
-        draw(s, width, height, time)
+        // the video frame comes first; only the live camera is recorded
+        var recorded = false
         recordChain?.let {
-            if (time - lastRecorded >= 32_000_000L) { lastRecorded = time; draw(it, recordWidth, recordHeight, time) }
+            if (time - lastRecorded >= 30_000_000L) {
+                lastRecorded = time
+                draw(it, recordWidth, recordHeight, time, emptyList(), force = true)
+                videoFrames++
+                recorded = true
+            }
+        }
+        // while recording, the phone picture takes turns with the video to halve the load
+        if (!recorded || time - lastPreview >= 50_000_000L) screen?.takeIf { ui.isReadyToRender }?.let {
+            lastPreview = time
+            draw(it, width, height, time, tiles)
         }
     }
 
@@ -477,6 +569,9 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
             r.prepare()
             recordChain = engine.createSwapChain(r.surface)
             r.start()
+            recordStart = SystemClock.uptimeMillis()
+            videoFrames = 0
+            lastRecorded = 0L
             button.text = "■ إيقاف"
         } catch (e: Exception) {
             Toast.makeText(this, "تعذر التسجيل: ${e.message}", Toast.LENGTH_LONG).show()
@@ -493,7 +588,11 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         recorder = null
         file?.close()
         if (!saved) uri?.let { contentResolver.delete(it, null, null) }
-        else Toast.makeText(this, "حُفظ في المعرض", Toast.LENGTH_SHORT).show()
+        else {
+            // shows how smooth the video really is: 30 is the target
+            val fps = videoFrames * 1000f / (SystemClock.uptimeMillis() - recordStart).coerceAtLeast(1)
+            Toast.makeText(this, "حُفظ في المعرض — %.0f إطاراً في الثانية".format(fps), Toast.LENGTH_LONG).show()
+        }
         button.text = "● تسجيل"
     }
 
