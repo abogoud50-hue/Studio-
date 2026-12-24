@@ -1,6 +1,9 @@
 package com.studio.virtual
 
 import android.Manifest
+import android.app.AlertDialog
+import android.text.InputType
+import android.widget.EditText
 import androidx.activity.ComponentActivity
 import android.content.ContentValues
 import android.content.pm.PackageManager
@@ -65,7 +68,12 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     private var placed = false
     private var camYaw = 0f
     private var camPitch = 0f
-    private val avatarZ get() = if (fullBody) .2f else -2.3f
+    private val avatarZ get() = if (fullBody || area.ready) .2f else -2.3f
+    private lateinit var walls: Walls
+    private var defaultFloor: FilamentAsset? = null
+    private var defaultWalls: FilamentAsset? = null
+    private var furniture: FilamentAsset? = null
+    private var decorated = true
     private var checked = false
     private var lastFrame = 0L
     private var lastRecorded = 0L
@@ -171,22 +179,72 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
             }
         })
         area = Area(this)
+        area.onChange = { showRoom() }
+        showRoom()
         root.addView(area, FrameLayout.LayoutParams(size, size, Gravity.BOTTOM or Gravity.START))
         bar.addView(Button(this).apply {
             text = "حدد المساحة"
-            setOnClickListener {
-                if (area.capturing) { area.cancel(); message("أُلغي التحديد") }
-                else {
-                    area.start()
-                    message("قف ثانيتين في كل زاوية من 4 زوايا، حتى تسمع النغمة. اضغط مطولاً لمسح المساحة")
-                }
-            }
-            setOnLongClickListener { area.clear(); message("مُسحت المساحة"); true }
+            setOnClickListener { chooseArea() }
         }, 1)
         setContentView(root)
 
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startTracking()
         else requestPermissions(arrayOf(Manifest.permission.CAMERA), 2)
+    }
+
+    // the measured room replaces the decorative one
+    private fun showRoom() {
+        val ready = area.ready
+        walls.build(area.walls(), if (ready) area.centerX else 0f, if (ready) area.centerDepth else 0f, .2f)
+        if (ready == decorated) {
+            decorated = !ready
+            listOfNotNull(defaultFloor, defaultWalls, furniture).forEach {
+                if (decorated) scene.addEntities(it.entities) else scene.removeEntities(it.entities)
+            }
+        }
+    }
+
+    private fun chooseArea() {
+        if (area.capturing || area.calibrating) {
+            area.cancel()
+            message("أُلغي التحديد")
+            return
+        }
+        AlertDialog.Builder(this).setTitle("حدد غرفتك")
+            .setItems(arrayOf("أقف في الزوايا الأربع", "أدخل قياسات الغرفة", "مسح الغرفة")) { _, choice ->
+                when (choice) {
+                    0 -> { area.start(); message("قف ثانيتين قرب كل زاوية يراك فيها الهاتف حتى تسمع النغمة") }
+                    1 -> askRoom()
+                    else -> { area.clear(); message("مُسحت الغرفة") }
+                }
+            }.show()
+    }
+
+    private fun askRoom() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 16, 48, 0) }
+        fun field(label: String) = EditText(this).apply {
+            hint = label
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            box.addView(this)
+        }
+        val wide = field("عرض الغرفة بالمتر")
+        val deep = field("طول الغرفة من جدار الهاتف إلى المقابل")
+        val right = field("من الهاتف إلى الجدار الذي على يمينك")
+        AlertDialog.Builder(this).setTitle("ضع الهاتف عند جدار، مستقيماً")
+            .setView(android.widget.ScrollView(this).apply { addView(box) })
+            .setPositiveButton("ابنِ الجدران") { _, _ ->
+                fun read(e: EditText) = e.text.toString().replace(',', '.').toFloatOrNull()
+                val w = read(wide)
+                val d = read(deep)
+                val r = read(right) ?: w?.div(2)
+                if (w == null || d == null || r == null || w !in 1.2f..12f || d !in 1.2f..12f || r !in 0f..w)
+                    message("القياسات غير صحيحة")
+                else {
+                    area.setRoom(w, d, r)
+                    message("قف ثابتاً 3 ثوان في منتصف طول الغرفة، على بعد %.1f م من الهاتف".format(d / 2))
+                }
+            }
+            .setNegativeButton("إلغاء", null).show()
     }
 
     @Suppress("DEPRECATION")
@@ -255,41 +313,48 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         if (body != null && body.walking) {
             area.feed(body.x, body.depth, SystemClock.uptimeMillis())?.let { message(it) }
         }
-        if (body != null && body.walking && area.ready && !area.capturing) {
+        if (body != null && body.walking && area.ready && !area.capturing && !area.calibrating) {
             // the character stays inside the measured floor space
-            val p = area.clamp(body.x, body.depth)
-            walkX = (p[0] - area.centerX).coerceIn(-2f, 2f)
-            walkZ = (area.centerDepth - p[1]).coerceIn(-1.2f, 1.5f)
+            val p = area.clamp(body.x, body.depth * area.depthScale)
+            walkX = p[0] - area.centerX
+            walkZ = area.centerDepth - p[1]
         } else if (body != null && body.walking) {
             if (zeroDepth == 0f) { zeroX = body.x; zeroDepth = body.depth }
             // stepping toward the phone brings the character toward the viewer
             walkX = (body.x - zeroX).coerceIn(if (width < height) -.7f else -2f, if (width < height) .7f else 2f)
             walkZ = (zeroDepth - body.depth).coerceIn(-.5f, .7f)
         }
-        val x = if (fullBody) walkX else 0f
-        val z = avatarZ + if (fullBody) walkZ else 0f
+        // in a measured room the character keeps its real place in every view
+        val moves = fullBody || area.ready
+        val x = if (moves) walkX else 0f
+        val z = avatarZ + if (moves) walkZ else 0f
         a.apply(shown, headYaw, headPitch, headRoll, body, x, z, 1f - exp(-dt * 14f), face != null)
     }
 
     private fun buildScene() {
         val loader = AssetLoader(engine, UbershaderProvider(engine), EntityManager.get())
-        val asset = loader.createAsset(Room.glb())!!
-        ResourceLoader(engine).loadResources(asset)
-        asset.releaseSourceData()
-        scene.addEntities(asset.entities)
+        fun load(boxes: List<FloatArray>) = loader.createAsset(Room.glb(boxes))!!.also {
+            ResourceLoader(engine).loadResources(it)
+            it.releaseSourceData()
+            scene.addEntities(it.entities)
+        }
+        defaultFloor = load(Room.floor)
+        defaultWalls = load(Room.defaultWalls)
+        walls = Walls(engine, scene, loader)
 
         // furniture: the model is in its own units, so scale it to meters and push it behind the character
         runCatching {
             val bytes = assets.open("room.glb").use { it.readBytes() }
             val buffer = java.nio.ByteBuffer.allocateDirect(bytes.size).put(bytes)
             buffer.flip()
-            val furniture = loader.createAsset(buffer)!!
-            ResourceLoader(engine).loadResources(furniture)
-            furniture.releaseSourceData()
+            val model = loader.createAsset(buffer)!!
+            ResourceLoader(engine).loadResources(model)
+            model.releaseSourceData()
             val tm = engine.transformManager
-            tm.setTransform(tm.getInstance(furniture.root), floatArrayOf(
+            tm.setTransform(tm.getInstance(model.root), floatArrayOf(
                 .27f, 0f, 0f, 0f, 0f, .27f, 0f, 0f, 0f, 0f, .27f, 0f, 0f, 0f, -2f, 1f))
-            scene.addEntities(furniture.entities)
+            scene.addEntities(model.entities)
+            furniture = model
         }.onFailure { message("تعذر تحميل الغرفة: ${it.message}") }
 
         runCatching { avatar = Avatar(this, engine, scene, loader) }
@@ -343,7 +408,10 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         var ty = if (fullBody) 1.0 else 1.5
         var tz = avatarZ.toDouble()
         // with a measured space the character walks further, so the camera follows
-        if (area.ready && fullBody) tx = walkX * .7
+        if (area.ready) {
+            tx = walkX * .7
+            tz += walkZ * .5
+        }
         var around = cy
         var up = cp
         var far = dist
@@ -367,6 +435,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
             eye[n] += (goal[n] - eye[n]) * glide
             look[n] += (target[n] - look[n]) * glide
         }
+        walls.cull(eye[0].toFloat(), eye[2].toFloat())
         camera.lookAt(eye[0], eye[1], eye[2], look[0], look[1], look[2], 0.0, 1.0, 0.0)
         val s = screen ?: return
         if (!ui.isReadyToRender) return

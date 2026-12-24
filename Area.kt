@@ -9,7 +9,7 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import kotlin.math.*
 
-// The real floor space: the person stands in its 4 corners, and the character stays inside it.
+// The real floor space, taken from 4 corners or from tape measurements. The walls are drawn around it.
 // Points are (x, distance from the phone) in metres. Valid only while the phone does not move.
 class Area(context: Context) : android.view.View(context) {
     private val store = context.getSharedPreferences("area", Context.MODE_PRIVATE)
@@ -21,21 +21,30 @@ class Area(context: Context) : android.view.View(context) {
     private var tone: ToneGenerator? = null
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
+    // hips stay this far from a real wall, so the walls are drawn this far outside the space
+    private val margin = .3f
+    private var target = 0f // known distance while calibrating, 0 if not calibrating
+    var depthScale = store.getFloat("depthScale", 1f) // corrects the phone's distance estimate
+        private set
+    var onChange: () -> Unit = {}
+
     var capturing = false
         private set
+    val calibrating get() = target > 0f
     val ready get() = shape.size >= 3
     val centerX get() = (shape.minOf { it[0] } + shape.maxOf { it[0] }) / 2
     val centerDepth get() = (shape.minOf { it[1] } + shape.maxOf { it[1] }) / 2
 
     init {
-        shape = store.getString("points", "").orEmpty().split(";").mapNotNull { text ->
-            val n = text.split(",").mapNotNull { it.toFloatOrNull() }
-            if (n.size == 2) floatArrayOf(n[0], n[1]) else null
-        }
+        shape = load()
     }
 
     fun start() {
         capturing = true
+        target = 0f
+        depthScale = 1f // corners and movement use the same raw estimate
+        shape = emptyList()
+        onChange()
         corners.clear()
         since = 0L
         invalidate()
@@ -43,14 +52,59 @@ class Area(context: Context) : android.view.View(context) {
 
     fun cancel() {
         capturing = false
+        target = 0f
         corners.clear()
+        // bring back the space that was saved before
+        shape = load()
+        depthScale = store.getFloat("depthScale", 1f)
+        onChange()
         invalidate()
     }
 
     fun clear() {
-        shape = emptyList()
-        store.edit().remove("points").apply()
+        store.edit().clear().apply()
         cancel()
+    }
+
+    // A rectangular room in metres. The phone stands against one wall, looking straight at the opposite one.
+    fun setRoom(wide: Float, deep: Float, right: Float) {
+        capturing = false
+        corners.clear()
+        val r = right - margin
+        val l = right - wide + margin
+        shape = listOf(floatArrayOf(l, margin), floatArrayOf(r, margin),
+            floatArrayOf(r, deep - margin), floatArrayOf(l, deep - margin))
+        depthScale = 1f
+        save()
+        target = deep / 2
+        since = 0L
+        onChange()
+        invalidate()
+    }
+
+    private fun load() = store.getString("points", "").orEmpty().split(";").mapNotNull { text ->
+        val n = text.split(",").mapNotNull { it.toFloatOrNull() }
+        if (n.size == 2) floatArrayOf(n[0], n[1]) else null
+    }
+
+    private fun save() = store.edit()
+        .putString("points", shape.joinToString(";") { "${it[0]},${it[1]}" })
+        .putFloat("depthScale", depthScale).apply()
+
+    // where the walls stand: the space pushed outwards by the margin, (x, depth) per corner
+    fun walls(): List<FloatArray> {
+        if (!ready) return emptyList()
+        fun outward(a: FloatArray, b: FloatArray): FloatArray {
+            val length = distance(a, b).coerceAtLeast(1e-5f)
+            return floatArrayOf((b[1] - a[1]) / length, -(b[0] - a[0]) / length)
+        }
+        return shape.indices.map { i ->
+            val p = shape[i]
+            val m = outward(shape[(i + shape.size - 1) % shape.size], p)
+            val n = outward(p, shape[(i + 1) % shape.size])
+            val k = margin / (1f + m[0] * n[0] + m[1] * n[1]).coerceAtLeast(.3f)
+            floatArrayOf(p[0] + (m[0] + n[0]) * k, p[1] + (m[1] + n[1]) * k)
+        }
     }
 
     private fun beep(kind: Int) {
@@ -62,9 +116,22 @@ class Area(context: Context) : android.view.View(context) {
 
     // Call with every body reading. Returns a message when something happened.
     fun feed(x: Float, depth: Float, now: Long): String? {
-        val p = floatArrayOf(x, depth)
+        val p = floatArrayOf(x, depth * depthScale)
         person = p
         invalidate()
+        if (calibrating) {
+            if (since == 0L || distance(p, anchor) > .25f) { anchor = p; since = now; return null }
+            if (now - since < 3000) return null
+            val factor = target / anchor[1].coerceAtLeast(.1f)
+            since = now
+            // far from the expected value means the person is not standing in the middle yet
+            if (factor !in .6f..1.6f) return "قف في منتصف طول الغرفة، على بعد %.1f م من الهاتف".format(target)
+            depthScale = factor
+            target = 0f
+            save()
+            beep(ToneGenerator.TONE_PROP_ACK)
+            return "تمت المعايرة، جدرانك جاهزة"
+        }
         if (!capturing) return null
         if (since == 0L || distance(p, anchor) > .25f) { anchor = p; since = now; return null }
         if (now - since < 2000 || corners.any { distance(it, p) < .6f }) return null
@@ -80,11 +147,13 @@ class Area(context: Context) : android.view.View(context) {
         val deep = found.maxOf { it[1] } - found.minOf { it[1] }
         corners.clear()
         if (found.size < 3 || wide < .6f || deep < .6f) {
+            cancel() // keep the room that was saved before
             beep(ToneGenerator.TONE_PROP_NACK)
             return "المساحة صغيرة جداً، أعد المحاولة"
         }
         shape = found
-        store.edit().putString("points", shape.joinToString(";") { "${it[0]},${it[1]}" }).apply()
+        save()
+        onChange()
         beep(ToneGenerator.TONE_PROP_ACK)
         return "تم: العرض %.1f م × العمق %.1f م".format(wide, deep)
     }
@@ -132,7 +201,10 @@ class Area(context: Context) : android.view.View(context) {
         val points = if (capturing) corners else shape
         if (!capturing && !ready) return
         canvas.drawColor(Color.argb(150, 0, 0, 0))
-        val scale = width / 5f // 5 m across
+        val outline = walls()
+        // fit the whole room in the square
+        val across = maxOf(5f, 2.2f * (outline.maxOfOrNull { abs(it[0]) } ?: 0f), 1.1f * (outline.maxOfOrNull { it[1] } ?: 0f))
+        val scale = width / across
         fun px(p: FloatArray) = width / 2f + p[0] * scale
         fun py(p: FloatArray) = height - p[1] * scale
         paint.style = Paint.Style.STROKE

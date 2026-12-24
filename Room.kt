@@ -12,7 +12,43 @@ object Room {
         List(a.length()) { i -> FloatArray(9) { a.getJSONArray(i).getDouble(it).toFloat() } }
     }
 
-    fun glb(): ByteBuffer {
+    val floor get() = boxes.take(1)
+    val defaultWalls get() = boxes.drop(1)
+
+    // A flat floor with the outline of the measured room. Corners are (x, z) in the scene, convex.
+    fun floorGlb(corners: List<FloatArray>): ByteBuffer {
+        val n = corners.size
+        // the triangles must face upwards whichever way round the corners go
+        var area = 0f
+        for (i in 0 until n) {
+            val a = corners[i]
+            val b = corners[(i + 1) % n]
+            area += a[0] * b[1] - b[0] * a[1]
+        }
+        val ring = if (area > 0f) corners.asReversed() else corners
+        val triangles = (n - 2) * 3
+        val length = n * 24 + triangles * 2
+        val padded = (length + 3) / 4 * 4
+        val bin = ByteBuffer.allocate(padded).order(ByteOrder.LITTLE_ENDIAN)
+        ring.forEach { bin.putFloat(it[0]).putFloat(0f).putFloat(it[1]) }
+        repeat(n) { bin.putFloat(0f).putFloat(1f).putFloat(0f) }
+        for (i in 1 until n - 1) bin.putShort(0).putShort(i.toShort()).putShort((i + 1).toShort())
+
+        val c = floor[0]
+        val min = "${ring.minOf { it[0] }},0,${ring.minOf { it[1] }}"
+        val max = "${ring.maxOf { it[0] }},0,${ring.maxOf { it[1] }}"
+        var json = """{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"indices":2,"material":0}]}],"materials":[{"pbrMetallicRoughness":{"baseColorFactor":[${c[6]},${c[7]},${c[8]},1],"metallicFactor":0,"roughnessFactor":0.7}}],"buffers":[{"byteLength":$padded}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":${n * 12}},{"buffer":0,"byteOffset":${n * 12},"byteLength":${n * 12}},{"buffer":0,"byteOffset":${n * 24},"byteLength":${triangles * 2}}],"accessors":[{"bufferView":0,"componentType":5126,"count":$n,"type":"VEC3","min":[$min],"max":[$max]},{"bufferView":1,"componentType":5126,"count":$n,"type":"VEC3"},{"bufferView":2,"componentType":5123,"count":$triangles,"type":"SCALAR"}]}"""
+        while (json.length % 4 != 0) json += " "
+        val j = json.toByteArray()
+        val out = ByteBuffer.allocateDirect(28 + j.size + padded).order(ByteOrder.LITTLE_ENDIAN)
+        out.putInt(0x46546C67).putInt(2).putInt(28 + j.size + padded)
+        out.putInt(j.size).putInt(0x4E4F534A).put(j)
+        out.putInt(padded).putInt(0x004E4942).put(bin.array())
+        out.flip()
+        return out
+    }
+
+    fun glb(boxes: List<FloatArray>): ByteBuffer {
         val faces = arrayOf(
             intArrayOf(1, 0, 0), intArrayOf(-1, 0, 0), intArrayOf(0, 1, 0),
             intArrayOf(0, -1, 0), intArrayOf(0, 0, 1), intArrayOf(0, 0, -1))
