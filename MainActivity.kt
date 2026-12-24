@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
     private var walkZ = 0f
     private val director = Director()
     private lateinit var skeleton: SkeletonView
+    private lateinit var area: Area
     private var lastSkeleton = 0L
     private val eye = DoubleArray(3)
     private val look = DoubleArray(3)
@@ -169,6 +170,19 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
                     android.view.View.GONE else android.view.View.VISIBLE
             }
         })
+        area = Area(this)
+        root.addView(area, FrameLayout.LayoutParams(size, size, Gravity.BOTTOM or Gravity.START))
+        bar.addView(Button(this).apply {
+            text = "حدد المساحة"
+            setOnClickListener {
+                if (area.capturing) { area.cancel(); message("أُلغي التحديد") }
+                else {
+                    area.start()
+                    message("قف ثانيتين في كل زاوية من 4 زوايا، حتى تسمع النغمة. اضغط مطولاً لمسح المساحة")
+                }
+            }
+            setOnLongClickListener { area.clear(); message("مُسحت المساحة"); true }
+        }, 1)
         setContentView(root)
 
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startTracking()
@@ -239,6 +253,14 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         val shown = if (voice > jaw) HashMap(weights).apply { put("jawOpen", voice) } else weights
         val body = tracker?.pose?.takeIf { SystemClock.uptimeMillis() - it.time < 500 }
         if (body != null && body.walking) {
+            area.feed(body.x, body.depth, SystemClock.uptimeMillis())?.let { message(it) }
+        }
+        if (body != null && body.walking && area.ready && !area.capturing) {
+            // the character stays inside the measured floor space
+            val p = area.clamp(body.x, body.depth)
+            walkX = (p[0] - area.centerX).coerceIn(-2f, 2f)
+            walkZ = (area.centerDepth - p[1]).coerceIn(-1.2f, 1.5f)
+        } else if (body != null && body.walking) {
             if (zeroDepth == 0f) { zeroX = body.x; zeroDepth = body.depth }
             // stepping toward the phone brings the character toward the viewer
             walkX = (body.x - zeroX).coerceIn(if (width < height) -.7f else -2f, if (width < height) .7f else 2f)
@@ -320,6 +342,8 @@ class MainActivity : ComponentActivity(), Choreographer.FrameCallback {
         var tx = 0.0
         var ty = if (fullBody) 1.0 else 1.5
         var tz = avatarZ.toDouble()
+        // with a measured space the character walks further, so the camera follows
+        if (area.ready && fullBody) tx = walkX * .7
         var around = cy
         var up = cp
         var far = dist
