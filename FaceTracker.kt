@@ -186,6 +186,17 @@ class FaceTracker(private val activity: ComponentActivity, private var rotation:
                 if (rise > .7f) jump = min(rise * 1.3f, 2.4f)
             }
             lastAnkles = ankles; lastHips = hips; lastScale = scale; lastFeet = now
+            // Picture height is fooled by a tilted or distant phone. The 3D knee angle is not:
+            // straight knees mean standing, and a squat is as deep as the knees are bent.
+            fun flex(h: Int, k: Int, a: Int): Float {
+                val u = floatArrayOf(world[k].x() - world[h].x(), world[k].y() - world[h].y(), world[k].z() - world[h].z())
+                val v = floatArrayOf(world[a].x() - world[k].x(), world[a].y() - world[k].y(), world[a].z() - world[k].z())
+                val d = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (hypot(hypot(u[0], u[1]), u[2]) * hypot(hypot(v[0], v[1]), v[2])).coerceAtLeast(1e-5f)
+                return acos(d.coerceIn(-1f, 1f)) * 57.296f
+            }
+            // the straighter knee decides, so lifting one leg is not read as a squat
+            val bend = min(flex(23, 25, 27), flex(24, 26, 28))
+            if (height > .45f) height = if (bend < 35f) 1f else (1f - (bend - 15f) / 180f).coerceIn(.46f, 1f)
             lastHeight = height; lastReach = reach
         } else {
             // hidden ankles don't mean "standing": keep the last posture and relax it slowly

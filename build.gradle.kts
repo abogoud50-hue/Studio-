@@ -4,6 +4,7 @@ plugins {
 }
 file("room.json").copyTo(file("src/main/resources/room.json"), overwrite = true)
 file("room.glb").copyTo(file("src/main/assets/room.glb"), overwrite = true)
+file("anim.bin").copyTo(file("src/main/assets/anim.bin"), overwrite = true)
 
 android {
     namespace = "com.studio.virtual"
